@@ -8,6 +8,8 @@ const instance = @import("instance.zig");
 const runtime_mod = @import("core/runtime.zig");
 const shell_mod = @import("core/shell.zig");
 const codemode_mod = @import("core/codemode.zig");
+const downstream_config = @import("mcp/downstream_config.zig");
+const gateway_mod = @import("mcp/gateway.zig");
 const stdio_mod = @import("mcp/stdio.zig");
 const oauth_mod = @import("http/oauth.zig");
 const http_server = @import("http/server.zig");
@@ -30,6 +32,9 @@ comptime {
     _ = @import("core/runtime.zig");
     _ = @import("tools/registry.zig");
     _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/downstream_config.zig");
+    _ = @import("mcp/http_transport.zig");
+    _ = @import("mcp/gateway.zig");
     _ = @import("http/oauth.zig");
     _ = @import("http/web.zig");
     _ = @import("http/server.zig");
@@ -292,17 +297,25 @@ fn runStdio(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     defer tasks.deinit();
     var code = codemode_mod.Manager.init(allocator, io, env);
     defer code.deinit();
+    const mcp_cfg = downstream_config.load(allocator, io, env) catch |err| blk: {
+        std.debug.print("extra-hands mcp config error: {s}\n", .{@errorName(err)});
+        break :blk downstream_config.Config.empty();
+    };
+    var gw = try gateway_mod.Gateway.init(allocator, io, env, mcp_cfg);
+    defer gw.deinit();
+    gw.startAll();
 
-    std.debug.print("extra-hands {s} stdio | workspace={s} | sandbox={s} | codemode={} | audit={s} | yolo={}\n", .{
+    std.debug.print("extra-hands {s} stdio | workspace={s} | sandbox={s} | codemode={} | ext_mcp={d} | audit={s} | yolo={}\n", .{
         version.version,
         rt.workspace,
         rt.sandbox_mode.str(),
         code.available(),
+        gw.count(),
         audit_path orelse "off",
         rt.yolo,
     });
 
-    try stdio_mod.serve(allocator, io, &rt, .{ .tasks = &tasks, .code = &code });
+    try stdio_mod.serve(allocator, io, &rt, .{ .tasks = &tasks, .code = &code, .gateway = &gw });
 }
 
 fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
@@ -359,6 +372,13 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     defer tasks.deinit();
     var code = codemode_mod.Manager.init(serve_alloc, io, env);
     defer code.deinit();
+    const mcp_cfg = downstream_config.load(serve_alloc, io, env) catch |err| blk: {
+        std.debug.print("extra-hands mcp config error: {s}\n", .{@errorName(err)});
+        break :blk downstream_config.Config.empty();
+    };
+    var gw = try gateway_mod.Gateway.init(serve_alloc, io, env, mcp_cfg);
+    defer gw.deinit();
+    gw.startAll();
 
     const tok = try auth.ensureOwnerToken(allocator, io, env);
     const dir = try config.configDir(allocator, io, env);
@@ -369,5 +389,5 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     const listen_host = host_override orelse cfg.effectiveListenHost();
     const port = port_override orelse cfg.listen_port;
 
-    try http_server.serve(allocator, io, &rt, .{ .tasks = &tasks, .code = &code }, &oauth, listen_host, port);
+    try http_server.serve(allocator, io, &rt, .{ .tasks = &tasks, .code = &code, .gateway = &gw }, &oauth, listen_host, port);
 }

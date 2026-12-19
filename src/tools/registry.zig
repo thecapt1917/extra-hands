@@ -8,6 +8,7 @@ const outline_mod = @import("../core/outline.zig");
 const skills_mod = @import("../core/skills.zig");
 const shell_mod = @import("../core/shell.zig");
 const codemode_mod = @import("../core/codemode.zig");
+const gateway_mod = @import("../mcp/gateway.zig");
 
 pub const max_tool_output_bytes: usize = 64 * 1024;
 
@@ -19,6 +20,7 @@ pub const static_guide =
 pub const Services = struct {
     tasks: *shell_mod.TaskManager,
     code: *codemode_mod.Manager,
+    gateway: ?*gateway_mod.Gateway = null,
 };
 
 pub const ToolResult = struct {
@@ -40,7 +42,7 @@ pub fn instructions(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime) ![]u
     return skills_mod.renderInstructions(allocator, static_guide, idx);
 }
 
-pub fn toolsListJson(allocator: std.mem.Allocator, yolo: bool, has_worker: bool) ![]u8 {
+pub fn toolsListJson(allocator: std.mem.Allocator, yolo: bool, has_worker: bool, gateway: ?*gateway_mod.Gateway) ![]u8 {
     const destructive = if (yolo) "false" else "true";
     const base = try std.fmt.allocPrint(allocator,
         "{{\"tools\":[" ++
@@ -60,15 +62,24 @@ pub fn toolsListJson(allocator: std.mem.Allocator, yolo: bool, has_worker: bool)
         "{{\"name\":\"manage_plan\",\"description\":\"Session-scoped checklist (Goal, up to 25 Steps, up to 25 Findings).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"set\",\"get\",\"clear\"]}},\"Goal\":{{\"type\":\"string\"}},\"Steps\":{{\"type\":\"array\",\"items\":{{\"type\":\"object\",\"properties\":{{\"Title\":{{\"type\":\"string\"}},\"Status\":{{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"skipped\",\"failed\"]}},\"Note\":{{\"type\":\"string\"}}}},\"required\":[\"Title\"]}}}},\"Findings\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}"
     , .{ destructive, destructive, destructive });
 
-    if (!has_worker) {
-        return std.fmt.allocPrint(allocator, "{s}]}}", .{base});
+    const full = if (!has_worker)
+        try std.fmt.allocPrint(allocator, "{s}", .{base})
+    else
+        try std.fmt.allocPrint(allocator,
+            "{s}," ++
+            "{{\"name\":\"execute\",\"description\":\"Run an isolated Python-subset Code Mode snippet calling await tools.*, await gather([...]), and sync mem.set/mem.get (do NOT await mem.*). Pass un-awaited coroutines to gather(). Module imports (e.g. time) are blocked. Prefer absolute workspace paths. Tool errors appear as r['isError']==True and set has_tool_error/tool_errors on the response while execute status stays 'done'; Python exceptions yield status 'error'. If execution runs longer than yield_time_ms (default 10000), it returns status 'running' with an execution_id for direct poll_execution or cancel_execution. Example: res = await tools.read_file({{\\\"Path\\\": \\\"README.md\\\"}}) or await tools.read_file(Path=\\\"README.md\\\").\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"code\":{{\"type\":\"string\"}},\"yield_time_ms\":{{\"type\":\"integer\"}}}},\"required\":[\"code\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":true}}}}," ++
+            "{{\"name\":\"poll_execution\",\"description\":\"Inspect a running or completed Code Mode execution record by execution_id. Direct MCP tool call only (blocked inside execute).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"execution_id\":{{\"type\":\"string\"}}}},\"required\":[\"execution_id\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+            "{{\"name\":\"cancel_execution\",\"description\":\"Cancel a running Code Mode execution by execution_id (idempotent on completed records). Direct MCP tool call only (blocked inside execute).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"execution_id\":{{\"type\":\"string\"}}}},\"required\":[\"execution_id\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}"
+        , .{ base, destructive });
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, full);
+    if (gateway) |gw| {
+        var first = false;
+        try gw.appendToolsJson(allocator, &out, &first);
     }
-    return std.fmt.allocPrint(allocator,
-        "{s}," ++
-        "{{\"name\":\"execute\",\"description\":\"Run an isolated Python-subset Code Mode snippet calling await tools.*, await gather([...]), and sync mem.set/mem.get (do NOT await mem.*). Pass un-awaited coroutines to gather(). Module imports (e.g. time) are blocked. Prefer absolute workspace paths. Tool errors appear as r['isError']==True and set has_tool_error/tool_errors on the response while execute status stays 'done'; Python exceptions yield status 'error'. If execution runs longer than yield_time_ms (default 10000), it returns status 'running' with an execution_id for direct poll_execution or cancel_execution. Example: res = await tools.read_file({{\\\"Path\\\": \\\"README.md\\\"}}) or await tools.read_file(Path=\\\"README.md\\\").\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"code\":{{\"type\":\"string\"}},\"yield_time_ms\":{{\"type\":\"integer\"}}}},\"required\":[\"code\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":true}}}}," ++
-        "{{\"name\":\"poll_execution\",\"description\":\"Inspect a running or completed Code Mode execution record by execution_id. Direct MCP tool call only (blocked inside execute).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"execution_id\":{{\"type\":\"string\"}}}},\"required\":[\"execution_id\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
-        "{{\"name\":\"cancel_execution\",\"description\":\"Cancel a running Code Mode execution by execution_id (idempotent on completed records). Direct MCP tool call only (blocked inside execute).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"execution_id\":{{\"type\":\"string\"}}}},\"required\":[\"execution_id\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}" ++
-        "]}}", .{ base, destructive });
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
 }
 
 fn capOutput(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -325,6 +336,12 @@ fn dispatch(
         if (!svc.code.available()) return error.WorkerNotAvailable;
         const id = getString(obj, "execution_id") orelse return error.MissingExecutionId;
         return .{ .text = try svc.code.cancel(allocator, session_id, id) };
+    }
+    if (svc.gateway) |gw| {
+        if (gateway_mod.Gateway.splitNamespaced(tool_name)) |ns| {
+            const res = try gw.callTool(allocator, ns.server, ns.tool, args_val);
+            return .{ .text = res.text, .is_error = res.is_error };
+        }
     }
     return error.UnknownTool;
 }

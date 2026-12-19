@@ -1431,39 +1431,48 @@ func toolsModule(call func(string, map[string]any) (map[string]any, error)) *val
 		if strings.HasPrefix(name, "_") {
 			return nil, py("AttributeError", "access to private attribute '"+name+"' is not allowed in execute")
 		}
+		allowed := false
 		for _, tool := range names {
-			if tool != name {
-				continue
+			if tool == name {
+				allowed = true
+				break
 			}
-			toolName := tool
-			return &value{k: vBuiltin, s: toolName, builtin: func(args []*value, kwargs map[string]*value) (*value, error) {
-				var raw map[string]any
-				switch {
-				case len(args) == 1 && len(kwargs) == 0 && args[0].k == vDict:
-					raw = args[0].goMap()
-				case len(args) == 0 && len(kwargs) > 0:
-					raw = make(map[string]any, len(kwargs))
-					for k, v := range kwargs {
-						raw[k] = v.goValue()
-					}
-				case len(args) == 0 && len(kwargs) == 0:
-					raw = map[string]any{}
-				default:
-					return nil, py("TypeError", "tool arguments must be a single dict or keyword arguments (e.g. tools.read_file({\"Path\": ...}) or tools.read_file(Path=...))")
-				}
-				return &value{k: vCoro, coroSafe: true, coro: func() (*value, error) {
-					if call == nil {
-						return nil, py("RuntimeError", "no tool host")
-					}
-					got, err := call(toolName, raw)
-					if err != nil {
-						return nil, err
-					}
-					return fromGo(got), nil
-				}}, nil
-			}}, nil
 		}
-		return nil, py("AttributeError", "module 'tools' has no attribute '"+name+"'")
+		if !allowed {
+			if idx := strings.Index(name, "__"); idx > 0 && idx+2 < len(name) {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return nil, py("AttributeError", "module 'tools' has no attribute '"+name+"'")
+		}
+		toolName := name
+		return &value{k: vBuiltin, s: toolName, builtin: func(args []*value, kwargs map[string]*value) (*value, error) {
+			var raw map[string]any
+			switch {
+			case len(args) == 1 && len(kwargs) == 0 && args[0].k == vDict:
+				raw = args[0].goMap()
+			case len(args) == 0 && len(kwargs) > 0:
+				raw = make(map[string]any, len(kwargs))
+				for k, v := range kwargs {
+					raw[k] = v.goValue()
+				}
+			case len(args) == 0 && len(kwargs) == 0:
+				raw = map[string]any{}
+			default:
+				return nil, py("TypeError", "tool arguments must be a single dict or keyword arguments (e.g. tools.read_file({\"Path\": ...}) or tools.read_file(Path=...))")
+			}
+			return &value{k: vCoro, coroSafe: true, coro: func() (*value, error) {
+				if call == nil {
+					return nil, py("RuntimeError", "no tool host")
+				}
+				got, err := call(toolName, raw)
+				if err != nil {
+					return nil, err
+				}
+				return fromGo(got), nil
+			}}, nil
+		}}, nil
 	}}
 }
 

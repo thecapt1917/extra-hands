@@ -256,7 +256,7 @@ fn handleMcpJsonRpc(
         return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_buf.items});
     }
     if (std.mem.eql(u8, method, "tools/list")) {
-        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available());
+        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available(), svc.gateway);
         return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_buf.items, list_json });
     }
     if (std.mem.eql(u8, method, "tools/call")) {
@@ -535,7 +535,7 @@ fn handleRequest(
             .{ .name = "Referrer-Policy", .value = "no-referrer" },
         };
         if (sessions.isValidHeader(req.header("cookie"))) {
-            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks);
+            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks, svc.gateway);
             try sendResponse(writer, 200, "OK", "text/html; charset=utf-8", &sec_hdrs, html, false);
         } else {
             const html = try web_mod.loginPageHtml(allocator, "");
