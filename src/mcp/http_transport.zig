@@ -156,7 +156,7 @@ pub const StreamableHttpTransport = struct {
 
         const url_dup = try a.dupe(u8, self.url);
         errdefer a.free(url_dup);
-        const body_dup = if (body.len > 0) try a.dupe(u8, body) else &.{};
+        const body_dup: []u8 = if (body.len > 0) try a.dupe(u8, body) else &.{};
         errdefer if (body_dup.len > 0) a.free(body_dup);
 
         var hdr_list = try a.alloc(downstream_config.Header, self.headers.len);
