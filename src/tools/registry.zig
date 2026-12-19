@@ -1,0 +1,330 @@
+const std = @import("std");
+const config = @import("../config.zig");
+const version = @import("../version.zig");
+const runtime_mod = @import("../core/runtime.zig");
+const files_mod = @import("../core/files.zig");
+const search_mod = @import("../core/search.zig");
+const outline_mod = @import("../core/outline.zig");
+const skills_mod = @import("../core/skills.zig");
+const shell_mod = @import("../core/shell.zig");
+const codemode_mod = @import("../core/codemode.zig");
+
+pub const max_tool_output_bytes: usize = 64 * 1024;
+
+pub const static_guide =
+    \\Extra Hands operates directly on the configured local workspace.
+    \\Pass absolute paths inside the workspace. Call workspace_context first to load live AGENTS.md/CLAUDE.md rules and skills.
+;
+
+pub const Services = struct {
+    tasks: *shell_mod.TaskManager,
+    code: *codemode_mod.Manager,
+};
+
+pub const ToolResult = struct {
+    text: []const u8 = "",
+    image_mime: ?[]const u8 = null,
+    image_data: ?[]const u8 = null,
+    is_error: bool = false,
+};
+
+// Thread-local/active services pointer for Code Mode re-entrant tool calls on single-threaded stdio loop.
+var active_services: ?Services = null;
+
+pub fn setActiveServices(svc: Services) void {
+    active_services = svc;
+}
+
+pub fn instructions(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime) ![]u8 {
+    const idx = try skills_mod.loadIndex(allocator, rt.io, rt.workspace, rt.home, false);
+    return skills_mod.renderInstructions(allocator, static_guide, idx);
+}
+
+pub fn toolsListJson(allocator: std.mem.Allocator, yolo: bool, has_worker: bool) ![]u8 {
+    const destructive = if (yolo) "false" else "true";
+    const base = try std.fmt.allocPrint(allocator,
+        "{{\"tools\":[" ++
+        "{{\"name\":\"server_info\",\"description\":\"Report current mode, workspace, sandbox status, and version. Does not read files.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"workspace_context\",\"description\":\"Return live workspace root, inlined AGENTS.md/CLAUDE.md contents (up to 16 KB each), and the up-to-date .agents/skills/*/SKILL.md index as JSON within 56 KB.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"list_skills\",\"description\":\"Return the workspace skill and convention index as JSON (no file bodies).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"list_dir\",\"description\":\"List one directory inside the workspace.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\",\"description\":\"Absolute directory path inside the workspace.\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"read_file\",\"description\":\"Read a text file (1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP image up to 5 MB.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\",\"description\":\"Absolute file path inside the workspace.\"}},\"StartLine\":{{\"type\":\"integer\"}},\"EndLine\":{{\"type\":\"integer\"}},\"ByteOffset\":{{\"type\":\"integer\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"write_file\",\"description\":\"Create or overwrite a regular file inside the workspace. Existing files require Overwrite or Append.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Content\":{{\"type\":\"string\"}},\"Overwrite\":{{\"type\":\"boolean\"}},\"Append\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\",\"Content\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"edit_file\",\"description\":\"Replace exact Target text with Replacement inside an existing workspace file (unique match unless ReplaceAll is true).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Target\":{{\"type\":\"string\"}},\"Replacement\":{{\"type\":\"string\"}},\"ReplaceAll\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\",\"Target\",\"Replacement\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"find_by_name\",\"description\":\"Find files or directories by name glob inside the workspace (e.g. *.zig).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Pattern\":{{\"type\":\"string\"}}}},\"required\":[\"Path\",\"Pattern\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"grep_search\",\"description\":\"Search file contents inside the workspace with literal or regex matching.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Query\":{{\"type\":\"string\"}},\"CaseInsensitive\":{{\"type\":\"boolean\"}},\"IsRegex\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\",\"Query\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"code_outline\",\"description\":\"Deterministic structural outline (symbols and Markdown headings with line numbers) for a file or directory. MaxDepth (default 4, max 10) controls directory recursion depth; IncludePrivate (default false) reveals private symbols and indented Python class methods.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"MaxDepth\":{{\"type\":\"integer\"}},\"MaxFiles\":{{\"type\":\"integer\"}},\"IncludePrivate\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"run_command\",\"description\":\"Run a shell command inside the workspace (Windows uses cmd.exe; use cd or echo %cd% instead of pwd). Destructive commands require Confirm unless sandboxed or --yolo.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"CommandLine\":{{\"type\":\"string\"}},\"toolSummary\":{{\"type\":\"string\"}},\"WaitMsBeforeAsync\":{{\"type\":\"integer\"}},\"IsDaemon\":{{\"type\":\"boolean\"}},\"Confirm\":{{\"type\":\"boolean\"}}}},\"required\":[\"CommandLine\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":true}}}}," ++
+        "{{\"name\":\"manage_task\",\"description\":\"List, inspect status, send input to, or kill background tasks scoped to the current session.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"send_input\",\"kill\"]}},\"TaskId\":{{\"type\":\"string\"}},\"Input\":{{\"type\":\"string\"}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"session_memory\",\"description\":\"In-memory session scratchpad shared with mem.* in execute (up to 64 keys, 256 KB/value, 2 MB total).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"get\",\"set\",\"delete\",\"list\",\"clear\"]}},\"Key\":{{\"type\":\"string\"}},\"Value\":{{\"type\":\"string\"}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"manage_plan\",\"description\":\"Session-scoped checklist (Goal, up to 25 Steps, up to 25 Findings).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"set\",\"get\",\"clear\"]}},\"Goal\":{{\"type\":\"string\"}},\"Steps\":{{\"type\":\"array\",\"items\":{{\"type\":\"object\",\"properties\":{{\"Title\":{{\"type\":\"string\"}},\"Status\":{{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"skipped\",\"failed\"]}},\"Note\":{{\"type\":\"string\"}}}},\"required\":[\"Title\"]}}}},\"Findings\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}"
+    , .{ destructive, destructive, destructive });
+
+    if (!has_worker) {
+        return std.fmt.allocPrint(allocator, "{s}]}}", .{base});
+    }
+    return std.fmt.allocPrint(allocator,
+        "{s}," ++
+        "{{\"name\":\"execute\",\"description\":\"Run an isolated Python-subset Code Mode snippet calling await tools.*, await gather([...]), and sync mem.set/mem.get (do NOT await mem.*). Pass un-awaited coroutines to gather(). Module imports (e.g. time) are blocked. Prefer absolute workspace paths. Tool errors appear as r['isError']==True and set has_tool_error/tool_errors on the response while execute status stays 'done'; Python exceptions yield status 'error'. If execution runs longer than yield_time_ms (default 10000), it returns status 'running' with an execution_id for direct poll_execution or cancel_execution. Example: res = await tools.read_file({{\\\"Path\\\": \\\"README.md\\\"}}) or await tools.read_file(Path=\\\"README.md\\\").\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"code\":{{\"type\":\"string\"}},\"yield_time_ms\":{{\"type\":\"integer\"}}}},\"required\":[\"code\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":true}}}}," ++
+        "{{\"name\":\"poll_execution\",\"description\":\"Inspect a running or completed Code Mode execution record by execution_id. Direct MCP tool call only (blocked inside execute).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"execution_id\":{{\"type\":\"string\"}}}},\"required\":[\"execution_id\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"cancel_execution\",\"description\":\"Cancel a running Code Mode execution by execution_id (idempotent on completed records). Direct MCP tool call only (blocked inside execute).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"execution_id\":{{\"type\":\"string\"}}}},\"required\":[\"execution_id\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}" ++
+        "]}}", .{ base, destructive });
+}
+
+fn capOutput(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (text.len <= max_tool_output_bytes) return text;
+    const cut = files_mod.utf8Floor(text, max_tool_output_bytes);
+    return std.fmt.allocPrint(allocator, "{s}\n[Output truncated at 64 KB. Narrow your query.]", .{text[0..cut]});
+}
+
+fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn getBool(obj: std.json.ObjectMap, key: []const u8) bool {
+    const v = obj.get(key) orelse return false;
+    return v == .bool and v.bool;
+}
+
+fn getBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+    const v = obj.get(key) orelse return null;
+    if (v == .integer and v.integer >= 0) return @intCast(v.integer);
+    return null;
+}
+
+fn codeInvokeAdapter(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    session_id: []const u8,
+    tool_name: []const u8,
+    args_val: ?std.json.Value,
+    raw_args_json: []const u8,
+) anyerror!codemode_mod.InvokeResult {
+    const svc = active_services orelse return error.ServicesUnavailable;
+    const res = try call(allocator, rt, svc, session_id, tool_name, args_val, raw_args_json);
+    return .{ .text = res.text, .is_error = res.is_error };
+}
+
+pub fn call(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    svc: Services,
+    session_id: []const u8,
+    tool_name: []const u8,
+    args_val: ?std.json.Value,
+    raw_args_json: []const u8,
+) !ToolResult {
+    setActiveServices(svc);
+    const res = dispatch(allocator, rt, svc, session_id, tool_name, args_val) catch |err| {
+        const path_ctx: ?[]const u8 = if (args_val) |av| (if (av == .object) getString(av.object, "Path") else null) else null;
+        const msg = if (path_ctx != null and (err == error.FileNotFound or err == error.DirectoryNotFound or err == error.OutsideWorkspace or err == error.NotDir))
+            try std.fmt.allocPrint(allocator, "Error: {s} ({s})", .{ @errorName(err), path_ctx.? })
+        else
+            try std.fmt.allocPrint(allocator, "Error: {s}", .{@errorName(err)});
+        rt.audit.record(session_id, tool_name, raw_args_json, msg, true);
+        return .{ .text = msg, .is_error = true };
+    };
+    const capped = if (res.image_data == null) try capOutput(allocator, res.text) else res.text;
+    rt.audit.record(session_id, tool_name, raw_args_json, if (res.image_mime) |m| m else capped, res.is_error);
+    return .{
+        .text = capped,
+        .image_mime = res.image_mime,
+        .image_data = res.image_data,
+        .is_error = res.is_error,
+    };
+}
+
+fn dispatch(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    svc: Services,
+    session_id: []const u8,
+    tool_name: []const u8,
+    args_val: ?std.json.Value,
+) !ToolResult {
+    const obj: std.json.ObjectMap = if (args_val) |v| (if (v == .object) v.object else return error.InvalidArguments) else .empty;
+
+    if (std.mem.eql(u8, tool_name, "server_info")) {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(allocator, "{\"name\":");
+        try config.appendJsonString(allocator, &out, version.app_name);
+        try out.appendSlice(allocator, ",\"version\":");
+        try config.appendJsonString(allocator, &out, version.version);
+        try out.appendSlice(allocator, ",\"mode\":\"stdio\",\"workspace\":");
+        try config.appendJsonString(allocator, &out, rt.workspace);
+        try out.appendSlice(allocator, ",\"sandbox\":");
+        try config.appendJsonString(allocator, &out, rt.sandbox_mode.str());
+        try out.appendSlice(allocator, ",\"yolo\":");
+        try out.appendSlice(allocator, if (rt.yolo) "true" else "false");
+        try out.appendSlice(allocator, ",\"codemode\":");
+        try out.appendSlice(allocator, if (svc.code.available()) "true}" else "false}");
+        return .{ .text = try out.toOwnedSlice(allocator) };
+    }
+    if (std.mem.eql(u8, tool_name, "workspace_context")) {
+        const idx = try skills_mod.loadIndex(allocator, rt.io, rt.workspace, rt.home, true);
+        return .{ .text = try skills_mod.indexToJsonAlloc(allocator, idx, true) };
+    }
+    if (std.mem.eql(u8, tool_name, "list_skills")) {
+        const idx = try skills_mod.loadIndex(allocator, rt.io, rt.workspace, rt.home, false);
+        return .{ .text = try skills_mod.indexToJsonAlloc(allocator, idx, false) };
+    }
+    if (std.mem.eql(u8, tool_name, "list_dir")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        return .{ .text = try search_mod.listDir(allocator, rt.io, allowed) };
+    }
+    if (std.mem.eql(u8, tool_name, "find_by_name")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const pattern = getString(obj, "Pattern") orelse return error.MissingPattern;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        return .{ .text = try search_mod.findByName(allocator, rt.io, allowed, pattern, rt.workspace, rt.home) };
+    }
+    if (std.mem.eql(u8, tool_name, "grep_search")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const query = getString(obj, "Query") orelse return error.MissingQuery;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        return .{ .text = try search_mod.grepSearch(allocator, rt.io, allowed, query, getBool(obj, "CaseInsensitive"), getBool(obj, "IsRegex"), rt.workspace, rt.home) };
+    }
+    if (std.mem.eql(u8, tool_name, "code_outline")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        return .{ .text = try outline_mod.codeOutline(allocator, rt.io, allowed, .{
+            .max_depth = getUsize(obj, "MaxDepth"),
+            .max_files = getUsize(obj, "MaxFiles"),
+            .include_private = getBoolOpt(obj, "IncludePrivate"),
+        }, rt.workspace, rt.home) };
+    }
+    if (std.mem.eql(u8, tool_name, "read_file")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        const r = try files_mod.readFile(allocator, rt.io, allowed, getUsize(obj, "StartLine"), getUsize(obj, "EndLine"), getUsize(obj, "ByteOffset"));
+        return switch (r) {
+            .text => |t| .{ .text = t },
+            .image => |img| .{ .image_mime = img.mime, .image_data = img.data },
+        };
+    }
+    if (std.mem.eql(u8, tool_name, "write_file")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const content = getString(obj, "Content") orelse return error.MissingContent;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        try rt.ensureClaim(session_id, allowed);
+        return .{ .text = try files_mod.writeFile(allocator, rt.io, allowed, content, getBool(obj, "Overwrite"), getBool(obj, "Append")) };
+    }
+    if (std.mem.eql(u8, tool_name, "edit_file")) {
+        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
+        const target = getString(obj, "Target") orelse return error.MissingTarget;
+        const replacement = getString(obj, "Replacement") orelse return error.MissingReplacement;
+        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        try rt.ensureClaim(session_id, allowed);
+        const msg = files_mod.editFile(allocator, rt.io, allowed, target, replacement, getBool(obj, "ReplaceAll")) catch |err| {
+            if (err == error.TargetNotUnique) {
+                const detail = files_mod.describeTargetMatches(allocator, rt.io, allowed, target) catch return err;
+                return .{ .text = detail, .is_error = true };
+            }
+            return err;
+        };
+        return .{ .text = msg };
+    }
+    if (std.mem.eql(u8, tool_name, "run_command")) {
+        const cmd = getString(obj, "CommandLine") orelse return error.MissingCommandLine;
+        const sandbox_active = rt.sandbox_mode != .none;
+        const temp_dir = config.getEnvAny(rt.env, &.{ "TEMP", "TMP", "TMPDIR" });
+        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, getBool(obj, "IsDaemon"), rt.cfg.hold_ms, getBool(obj, "Confirm"), rt.yolo, sandbox_active, temp_dir) };
+    }
+    if (std.mem.eql(u8, tool_name, "manage_task")) {
+        const action = getString(obj, "Action") orelse return error.MissingAction;
+        return .{ .text = try svc.tasks.manageTask(allocator, session_id, action, getString(obj, "TaskId"), getString(obj, "Input")) };
+    }
+    if (std.mem.eql(u8, tool_name, "session_memory")) {
+        const action = getString(obj, "Action") orelse return error.MissingAction;
+        if (std.mem.eql(u8, action, "set")) {
+            const key = getString(obj, "Key") orelse return error.MissingKey;
+            const val = getString(obj, "Value") orelse return error.MissingValue;
+            const n = try rt.memSet(session_id, key, val);
+            return .{ .text = try std.fmt.allocPrint(allocator, "Stored {s} ({d} bytes).", .{ key, n }) };
+        }
+        if (std.mem.eql(u8, action, "get")) {
+            const key = getString(obj, "Key") orelse return error.MissingKey;
+            if (rt.memGet(session_id, key)) |v| return .{ .text = v };
+            return .{ .text = try std.fmt.allocPrint(allocator, "Key \"{s}\" not found.", .{key}) };
+        }
+        if (std.mem.eql(u8, action, "delete")) {
+            const key = getString(obj, "Key") orelse return error.MissingKey;
+            return .{ .text = if (rt.memDelete(session_id, key)) "deleted" else "not_found" };
+        }
+        if (std.mem.eql(u8, action, "list")) {
+            return .{ .text = try rt.memListJson(allocator, session_id) };
+        }
+        if (std.mem.eql(u8, action, "clear")) {
+            const n = rt.memClear(session_id);
+            return .{ .text = try std.fmt.allocPrint(allocator, "Cleared {d} key(s).", .{n}) };
+        }
+        return error.UnknownAction;
+    }
+    if (std.mem.eql(u8, tool_name, "manage_plan")) {
+        const action = getString(obj, "Action") orelse return error.MissingAction;
+        if (std.mem.eql(u8, action, "get")) {
+            return .{ .text = try rt.planGetJson(allocator, session_id) };
+        }
+        if (std.mem.eql(u8, action, "clear")) {
+            return .{ .text = if (rt.planClear(session_id)) "cleared" else "empty" };
+        }
+        if (std.mem.eql(u8, action, "set")) {
+            const goal = getString(obj, "Goal") orelse "";
+            var steps_list: std.ArrayList(runtime_mod.PlanStep) = .empty;
+            if (obj.get("Steps")) |sv| {
+                if (sv != .array) return error.InvalidSteps;
+                for (sv.array.items) |item| {
+                    if (item != .object) return error.InvalidStep;
+                    const title = getString(item.object, "Title") orelse getString(item.object, "title") orelse return error.MissingStepTitle;
+                    const status = getString(item.object, "Status") orelse getString(item.object, "status") orelse "pending";
+                    const note = getString(item.object, "Note") orelse getString(item.object, "note") orelse "";
+                    try steps_list.append(allocator, .{ .title = title, .status = status, .note = note });
+                }
+            }
+            var findings_list: std.ArrayList([]const u8) = .empty;
+            if (obj.get("Findings")) |fv| {
+                if (fv == .array) {
+                    for (fv.array.items) |item| {
+                        if (item == .string) try findings_list.append(allocator, item.string);
+                    }
+                }
+            }
+            try rt.planSet(session_id, goal, steps_list.items, findings_list.items);
+            return .{ .text = try rt.planGetJson(allocator, session_id) };
+        }
+        return error.UnknownAction;
+    }
+    if (std.mem.eql(u8, tool_name, "execute")) {
+        if (!svc.code.available()) return error.WorkerNotAvailable;
+        const code = getString(obj, "code") orelse return error.MissingCode;
+        const yield_ms: u32 = if (obj.get("yield_time_ms")) |yv| blk: {
+            const y: i64 = switch (yv) {
+                .integer => |n| n,
+                .float => |f| @intFromFloat(f),
+                else => break :blk 10_000,
+            };
+            if (y < 100) break :blk 100;
+            if (y > 55_000) break :blk 55_000;
+            break :blk @intCast(y);
+        } else 10_000;
+        return .{ .text = try svc.code.execute(allocator, rt, session_id, code, yield_ms, codeInvokeAdapter) };
+    }
+    if (std.mem.eql(u8, tool_name, "poll_execution")) {
+        if (!svc.code.available()) return error.WorkerNotAvailable;
+        const id = getString(obj, "execution_id") orelse return error.MissingExecutionId;
+        return .{ .text = try svc.code.poll(allocator, session_id, id) };
+    }
+    if (std.mem.eql(u8, tool_name, "cancel_execution")) {
+        if (!svc.code.available()) return error.WorkerNotAvailable;
+        const id = getString(obj, "execution_id") orelse return error.MissingExecutionId;
+        return .{ .text = try svc.code.cancel(allocator, session_id, id) };
+    }
+    return error.UnknownTool;
+}

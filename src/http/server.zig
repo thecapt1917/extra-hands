@@ -1,0 +1,630 @@
+const std = @import("std");
+const Io = std.Io;
+const net = std.Io.net;
+
+const config = @import("../config.zig");
+const version = @import("../version.zig");
+const auth = @import("../auth.zig");
+const instance = @import("../instance.zig");
+const runtime_mod = @import("../core/runtime.zig");
+const registry = @import("../tools/registry.zig");
+const oauth_mod = @import("oauth.zig");
+const web_mod = @import("web.zig");
+
+const max_req_bytes: usize = 8 * 1024 * 1024;
+const max_port_retries: u16 = 30;
+
+pub const Header = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const Request = struct {
+    method: []const u8,
+    target: []const u8,
+    path: []const u8,
+    query: []const u8,
+    headers: []const Header,
+    body: []const u8,
+
+    pub fn header(self: Request, name: []const u8) ?[]const u8 {
+        for (self.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+};
+
+fn urlDecode(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '+') {
+            try out.append(allocator, ' ');
+        } else if (raw[i] == '%' and i + 2 < raw.len) {
+            const byte = std.fmt.parseInt(u8, raw[i + 1 .. i + 3], 16) catch {
+                try out.append(allocator, raw[i]);
+                continue;
+            };
+            try out.append(allocator, byte);
+            i += 2;
+        } else {
+            try out.append(allocator, raw[i]);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn formGet(allocator: std.mem.Allocator, encoded: []const u8, key: []const u8) !?[]u8 {
+    var it = std.mem.splitScalar(u8, encoded, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const k = pair[0..eq];
+        if (std.mem.eql(u8, k, key)) {
+            return try urlDecode(allocator, pair[eq + 1 ..]);
+        }
+    }
+    return null;
+}
+
+fn isLoopbackHost(host_hdr: []const u8) bool {
+    var host = host_hdr;
+    if (std.mem.startsWith(u8, host, "[")) {
+        const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        host = host[1..end];
+    } else if (std.mem.indexOfScalar(u8, host, ':')) |colon| {
+        host = host[0..colon];
+    }
+    return std.ascii.eqlIgnoreCase(host, "127.0.0.1") or
+        std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.ascii.eqlIgnoreCase(host, "::1");
+}
+
+pub fn hostAllowed(host_hdr: ?[]const u8, public_base_url: ?[]const u8) bool {
+    const h = host_hdr orelse return false;
+    if (isLoopbackHost(h)) return true;
+    const base = public_base_url orelse return false;
+    const uri = std.Uri.parse(base) catch return false;
+    const pub_host_comp = uri.host orelse return false;
+    const pub_host = switch (pub_host_comp) {
+        .raw => |r| r,
+        .percent_encoded => |pe| pe,
+    };
+    if (std.ascii.eqlIgnoreCase(h, pub_host)) return true;
+    // Allow explicit :443 suffix matching public host.
+    if (std.mem.indexOfScalar(u8, h, ':')) |colon| {
+        return std.ascii.eqlIgnoreCase(h[0..colon], pub_host) and std.mem.eql(u8, h[colon + 1 ..], "443");
+    }
+    return false;
+}
+
+fn sendResponse(
+    writer: *Io.Writer,
+    status: u16,
+    reason: []const u8,
+    content_type: []const u8,
+    extra_headers: []const Header,
+    body: []const u8,
+    allow_cors: bool,
+) !void {
+    try writer.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason });
+    try writer.print("Content-Type: {s}\r\n", .{content_type});
+    try writer.print("Content-Length: {d}\r\n", .{body.len});
+    if (allow_cors) {
+        try writer.writeAll("Access-Control-Allow-Origin: *\r\n");
+        try writer.writeAll("Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n");
+        try writer.writeAll("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
+    }
+    try writer.writeAll("X-Content-Type-Options: nosniff\r\n");
+    try writer.writeAll("Connection: close\r\n");
+    for (extra_headers) |eh| {
+        try writer.print("{s}: {s}\r\n", .{ eh.name, eh.value });
+    }
+    try writer.writeAll("\r\n");
+    if (body.len > 0) try writer.writeAll(body);
+    try writer.flush();
+}
+
+fn readRequest(allocator: std.mem.Allocator, reader: *Io.Reader) !?Request {
+    var head: std.ArrayList(u8) = .empty;
+    while (head.items.len < 64 * 1024) {
+        const b = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => return err,
+        };
+        try head.append(allocator, b);
+        if (head.items.len >= 4 and std.mem.eql(u8, head.items[head.items.len - 4 ..], "\r\n\r\n")) break;
+    }
+    if (head.items.len < 4) return null;
+
+    const header_text = head.items[0 .. head.items.len - 4];
+    var line_it = std.mem.splitSequence(u8, header_text, "\r\n");
+    const req_line = line_it.next() orelse return null;
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method = parts.next() orelse return null;
+    const target = parts.next() orelse return null;
+
+    const q_idx = std.mem.indexOfScalar(u8, target, '?');
+    const path = if (q_idx) |qi| target[0..qi] else target;
+    const query = if (q_idx) |qi| target[qi + 1 ..] else "";
+
+    var headers: std.ArrayList(Header) = .empty;
+    var content_length: usize = 0;
+    while (line_it.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            content_length = std.fmt.parseInt(usize, val, 10) catch 0;
+        }
+        try headers.append(allocator, .{ .name = name, .value = val });
+    }
+    if (content_length > max_req_bytes) return error.RequestTooLarge;
+
+    var body: []u8 = &.{};
+    if (content_length > 0) {
+        body = try allocator.alloc(u8, content_length);
+        var read: usize = 0;
+        while (read < content_length) {
+            body[read] = reader.takeByte() catch return error.UnexpectedEndOfStream;
+            read += 1;
+        }
+    }
+
+    return .{
+        .method = method,
+        .target = target,
+        .path = path,
+        .query = query,
+        .headers = try headers.toOwnedSlice(allocator),
+        .body = body,
+    };
+}
+
+fn parseBasicClientCreds(allocator: std.mem.Allocator, auth_hdr: []const u8) !?struct { id: []const u8, secret: []const u8 } {
+    if (!std.ascii.startsWithIgnoreCase(auth_hdr, "Basic ")) return null;
+    const b64 = std.mem.trim(u8, auth_hdr[6..], " \t");
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
+    const dec = try allocator.alloc(u8, dec_len);
+    std.base64.standard.Decoder.decode(dec, b64) catch return null;
+    const colon = std.mem.indexOfScalar(u8, dec, ':') orelse return null;
+    return .{
+        .id = try urlDecode(allocator, dec[0..colon]),
+        .secret = try urlDecode(allocator, dec[colon + 1 ..]),
+    };
+}
+
+fn handleMcpJsonRpc(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    svc: registry.Services,
+    session_scope: []const u8,
+    body: []const u8,
+) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");
+    };
+    if (parsed.value != .object) {
+        return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}");
+    }
+    const obj = parsed.value.object;
+    const id_val = obj.get("id");
+    const method_v = obj.get("method") orelse {
+        return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Missing method\"}}");
+    };
+    if (method_v != .string) {
+        return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid method\"}}");
+    }
+    const method = method_v.string;
+
+    var id_buf: std.ArrayList(u8) = .empty;
+    if (id_val) |id| {
+        switch (id) {
+            .integer => |n| {
+                const s = try std.fmt.allocPrint(allocator, "{d}", .{n});
+                defer allocator.free(s);
+                try id_buf.appendSlice(allocator, s);
+            },
+            .string => |s| try config.appendJsonString(allocator, &id_buf, s),
+            else => try id_buf.appendSlice(allocator, "null"),
+        }
+    } else {
+        try id_buf.appendSlice(allocator, "null");
+    }
+
+    if (std.mem.startsWith(u8, method, "notifications/") and id_val == null) {
+        return allocator.dupe(u8, "");
+    }
+    if (std.mem.eql(u8, method, "initialize")) {
+        const instr = try registry.instructions(allocator, rt);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
+        try out.appendSlice(allocator, id_buf.items);
+        try out.appendSlice(allocator, ",\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":");
+        try config.appendJsonString(allocator, &out, version.app_name);
+        try out.appendSlice(allocator, ",\"title\":\"Extra Hands\",\"version\":");
+        try config.appendJsonString(allocator, &out, version.version);
+        try out.appendSlice(allocator, "},\"instructions\":");
+        try config.appendJsonString(allocator, &out, instr);
+        try out.appendSlice(allocator, "}}");
+        return out.toOwnedSlice(allocator);
+    }
+    if (std.mem.eql(u8, method, "ping")) {
+        return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_buf.items});
+    }
+    if (std.mem.eql(u8, method, "tools/list")) {
+        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available());
+        return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_buf.items, list_json });
+    }
+    if (std.mem.eql(u8, method, "tools/call")) {
+        const params = obj.get("params") orelse return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32602,\"message\":\"Missing params\"}}}}", .{id_buf.items});
+        if (params != .object) return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32602,\"message\":\"Invalid params\"}}}}", .{id_buf.items});
+        const name_v = params.object.get("name") orelse return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32602,\"message\":\"Missing tool name\"}}}}", .{id_buf.items});
+        if (name_v != .string) return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32602,\"message\":\"Invalid tool name\"}}}}", .{id_buf.items});
+        const args_val = params.object.get("arguments");
+        const args_json = if (args_val) |av|
+            std.json.Stringify.valueAlloc(allocator, av, .{}) catch "{}"
+        else
+            "{}";
+        const res = try registry.call(allocator, rt, svc, session_scope, name_v.string, args_val, args_json);
+
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
+        try out.appendSlice(allocator, id_buf.items);
+        try out.appendSlice(allocator, ",\"result\":{\"content\":[");
+        if (res.image_mime) |mime| {
+            const img = res.image_data orelse &.{};
+            const enc_len = std.base64.standard.Encoder.calcSize(img.len);
+            const b64 = try allocator.alloc(u8, enc_len);
+            _ = std.base64.standard.Encoder.encode(b64, img);
+            try out.appendSlice(allocator, "{\"type\":\"image\",\"mimeType\":");
+            try config.appendJsonString(allocator, &out, mime);
+            try out.appendSlice(allocator, ",\"data\":");
+            try config.appendJsonString(allocator, &out, b64);
+            try out.appendSlice(allocator, "}");
+        } else {
+            try out.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+            try config.appendJsonString(allocator, &out, res.text);
+            try out.appendSlice(allocator, "}");
+        }
+        try out.appendSlice(allocator, "],\"isError\":");
+        try out.appendSlice(allocator, if (res.is_error) "true}}" else "false}}");
+        return out.toOwnedSlice(allocator);
+    }
+    return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}", .{id_buf.items});
+}
+
+const ConnCtx = struct {
+    stream: net.Stream,
+    io: Io,
+    rt: *runtime_mod.Runtime,
+    svc: registry.Services,
+    oauth: *oauth_mod.Provider,
+    sessions: *web_mod.SessionStore,
+    require_oauth: bool,
+    issuer: []const u8,
+};
+
+fn handleConn(ctx: *ConnCtx) void {
+    defer std.heap.smp_allocator.destroy(ctx);
+    defer ctx.stream.close(ctx.io);
+
+    var conn_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer conn_arena.deinit();
+    const a = conn_arena.allocator();
+
+    var rbuf: [16 * 1024]u8 = undefined;
+    var wbuf: [16 * 1024]u8 = undefined;
+    var sreader = ctx.stream.reader(ctx.io, &rbuf);
+    var swriter = ctx.stream.writer(ctx.io, &wbuf);
+
+    const req = (readRequest(a, &sreader.interface) catch return) orelse return;
+    handleRequest(a, ctx.rt, ctx.svc, ctx.oauth, ctx.sessions, ctx.require_oauth, ctx.issuer, req, &swriter.interface) catch {};
+}
+
+pub fn serve(
+    base_allocator: std.mem.Allocator,
+    io: Io,
+    rt: *runtime_mod.Runtime,
+    svc: registry.Services,
+    oauth: *oauth_mod.Provider,
+    listen_host: []const u8,
+    preferred_port: u16,
+) !void {
+    const require_oauth = rt.cfg.connect != .local;
+
+    // Bind port with +30 fallback (overflow-safe).
+    var port = preferred_port;
+    var server: net.Server = undefined;
+    var bound = false;
+    var attempt: u16 = 0;
+    while (attempt <= max_port_retries) : (attempt += 1) {
+        if (attempt > std.math.maxInt(u16) - preferred_port) break;
+        const p = preferred_port + attempt;
+        const addr = net.IpAddress.parse(listen_host, p) catch net.IpAddress.parse("127.0.0.1", p) catch unreachable;
+        if (addr.listen(io, .{ .reuse_address = true })) |srv| {
+            server = srv;
+            port = p;
+            bound = true;
+            break;
+        } else |_| {}
+    }
+    if (!bound) return error.PortBindFailed;
+    defer server.deinit(io);
+
+    const issuer = if (rt.cfg.public_base_url) |base|
+        try base_allocator.dupe(u8, std.mem.trimEnd(u8, base, "/"))
+    else
+        try std.fmt.allocPrint(base_allocator, "http://{s}:{d}", .{ listen_host, port });
+    defer base_allocator.free(issuer);
+
+    const mcp_url = try std.fmt.allocPrint(base_allocator, "{s}/mcp", .{issuer});
+    defer base_allocator.free(mcp_url);
+
+    var sessions = web_mod.SessionStore.init(std.heap.smp_allocator, io);
+    defer sessions.deinit();
+
+    try instance.write(base_allocator, io, rt.env, listen_host, port, mcp_url);
+    defer instance.clear(base_allocator, io, rt.env);
+
+    std.debug.print("extra-hands {s} serve | mode={s} | listen={s}:{d} | mcp={s}\n", .{
+        version.version,
+        rt.cfg.connect.str(),
+        listen_host,
+        port,
+        mcp_url,
+    });
+    std.debug.print("Owner password: {s}\n", .{oauth.owner_token});
+    std.debug.print("Audit console:  {s}/web/\n", .{issuer});
+
+    while (true) {
+        const stream = server.accept(io) catch continue;
+        const ctx = std.heap.smp_allocator.create(ConnCtx) catch {
+            stream.close(io);
+            continue;
+        };
+        ctx.* = .{
+            .stream = stream,
+            .io = io,
+            .rt = rt,
+            .svc = svc,
+            .oauth = oauth,
+            .sessions = &sessions,
+            .require_oauth = require_oauth,
+            .issuer = issuer,
+        };
+        const t = std.Thread.spawn(.{}, handleConn, .{ctx}) catch {
+            // Fallback inline if thread spawn fails under extreme load.
+            handleConn(ctx);
+            continue;
+        };
+        t.detach();
+    }
+}
+
+fn handleRequest(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    svc: registry.Services,
+    oauth: *oauth_mod.Provider,
+    sessions: *web_mod.SessionStore,
+    require_oauth: bool,
+    issuer: []const u8,
+    req: Request,
+    writer: *Io.Writer,
+) !void {
+    if (std.mem.eql(u8, req.method, "OPTIONS")) {
+        try sendResponse(writer, 204, "No Content", "text/plain", &.{}, "", true);
+        return;
+    }
+
+    if (std.mem.eql(u8, req.path, "/healthz")) {
+        const body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"version\":\"{s}\"}}", .{version.version});
+        try sendResponse(writer, 200, "OK", "application/json", &.{}, body, true);
+        return;
+    }
+
+    if (std.mem.eql(u8, req.path, "/icon.svg") or std.mem.eql(u8, req.path, "/icon.png") or std.mem.eql(u8, req.path, "/favicon.png")) {
+        try sendResponse(writer, 200, "OK", "image/svg+xml", &.{}, web_mod.icon_svg, false);
+        return;
+    }
+
+    // OAuth 2.1 Discovery
+    if (std.mem.eql(u8, req.path, "/.well-known/oauth-authorization-server") or
+        std.mem.eql(u8, req.path, "/.well-known/oauth-authorization-server/mcp") or
+        std.mem.eql(u8, req.path, "/.well-known/openid-configuration"))
+    {
+        const meta = try oauth.metadataJson(allocator, issuer);
+        try sendResponse(writer, 200, "OK", "application/json", &.{}, meta, true);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/.well-known/oauth-protected-resource") or
+        std.mem.eql(u8, req.path, "/.well-known/oauth-protected-resource/mcp"))
+    {
+        const pr = try oauth_mod.Provider.protectedResourceJson(allocator, issuer);
+        try sendResponse(writer, 200, "OK", "application/json", &.{}, pr, true);
+        return;
+    }
+
+    // OAuth 2.1 Dynamic Client Registration
+    if (std.mem.eql(u8, req.path, "/register") and std.mem.eql(u8, req.method, "POST")) {
+        const resp = oauth.registerClientJson(allocator, req.body) catch |err| {
+            const msg = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_client_metadata\",\"error_description\":\"{s}\"}}", .{@errorName(err)});
+            try sendResponse(writer, 400, "Bad Request", "application/json", &.{}, msg, false);
+            return;
+        };
+        try sendResponse(writer, 201, "Created", "application/json", &.{}, resp, false);
+        return;
+    }
+
+    // OAuth 2.1 Authorize
+    if (std.mem.eql(u8, req.path, "/authorize")) {
+        if (std.mem.eql(u8, req.method, "GET")) {
+            const cid = (try formGet(allocator, req.query, "client_id")) orelse "";
+            const ruri = (try formGet(allocator, req.query, "redirect_uri")) orelse "";
+            const ch = (try formGet(allocator, req.query, "code_challenge")) orelse "";
+            const cm = (try formGet(allocator, req.query, "code_challenge_method")) orelse "S256";
+            const st = (try formGet(allocator, req.query, "state")) orelse "";
+            const res = (try formGet(allocator, req.query, "resource")) orelse "";
+            const txn = oauth.beginAuthorize(cid, ruri, ch, cm, st, res) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "Authorization failed: {s}", .{@errorName(err)});
+                try sendResponse(writer, 400, "Bad Request", "text/plain", &.{}, msg, false);
+                return;
+            };
+            const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "");
+            try sendResponse(writer, 200, "OK", "text/html; charset=utf-8", &.{}, html, false);
+            return;
+        }
+        if (std.mem.eql(u8, req.method, "POST")) {
+            const txn = (try formGet(allocator, req.body, "txn")) orelse "";
+            const pw = (try formGet(allocator, req.body, "password")) orelse "";
+            const redirect = oauth.approve(allocator, txn, pw) catch {
+                const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "Invalid owner password.");
+                try sendResponse(writer, 403, "Forbidden", "text/html; charset=utf-8", &.{}, html, false);
+                return;
+            };
+            try sendResponse(writer, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = redirect }}, "", false);
+            return;
+        }
+    }
+
+    // OAuth 2.1 Token
+    if (std.mem.eql(u8, req.path, "/token") and std.mem.eql(u8, req.method, "POST")) {
+        const grant = (try formGet(allocator, req.body, "grant_type")) orelse "";
+        var cid = (try formGet(allocator, req.body, "client_id")) orelse "";
+        var sec = (try formGet(allocator, req.body, "client_secret")) orelse "";
+        if (req.header("authorization")) |ah| {
+            if (try parseBasicClientCreds(allocator, ah)) |bc| {
+                cid = bc.id;
+                sec = bc.secret;
+            }
+        }
+        if (std.mem.eql(u8, grant, "authorization_code")) {
+            const code = (try formGet(allocator, req.body, "code")) orelse "";
+            const ver = (try formGet(allocator, req.body, "code_verifier")) orelse "";
+            const ruri = (try formGet(allocator, req.body, "redirect_uri")) orelse "";
+            const tok_json = oauth.exchangeCode(allocator, cid, sec, code, ver, ruri) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_grant\",\"error_description\":\"{s}\"}}", .{@errorName(err)});
+                try sendResponse(writer, 400, "Bad Request", "application/json", &.{}, msg, false);
+                return;
+            };
+            try sendResponse(writer, 200, "OK", "application/json", &.{.{ .name = "Cache-Control", .value = "no-store" }}, tok_json, false);
+            return;
+        }
+        if (std.mem.eql(u8, grant, "refresh_token")) {
+            const ref = (try formGet(allocator, req.body, "refresh_token")) orelse "";
+            const tok_json = oauth.exchangeRefresh(allocator, cid, sec, ref) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_grant\",\"error_description\":\"{s}\"}}", .{@errorName(err)});
+                try sendResponse(writer, 400, "Bad Request", "application/json", &.{}, msg, false);
+                return;
+            };
+            try sendResponse(writer, 200, "OK", "application/json", &.{.{ .name = "Cache-Control", .value = "no-store" }}, tok_json, false);
+            return;
+        }
+        try sendResponse(writer, 400, "Bad Request", "application/json", &.{}, "{\"error\":\"unsupported_grant_type\"}", false);
+        return;
+    }
+
+    // /web/ Audit Console
+    if (std.mem.eql(u8, req.path, "/web") or std.mem.eql(u8, req.path, "/web/")) {
+        const sec_hdrs = [_]Header{
+            .{ .name = "X-Frame-Options", .value = "DENY" },
+            .{ .name = "Referrer-Policy", .value = "no-referrer" },
+        };
+        if (sessions.isValidHeader(req.header("cookie"))) {
+            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks);
+            try sendResponse(writer, 200, "OK", "text/html; charset=utf-8", &sec_hdrs, html, false);
+        } else {
+            const html = try web_mod.loginPageHtml(allocator, "");
+            try sendResponse(writer, 200, "OK", "text/html; charset=utf-8", &sec_hdrs, html, false);
+        }
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/web/login") and std.mem.eql(u8, req.method, "POST")) {
+        const pw = (try formGet(allocator, req.body, "password")) orelse "";
+        if (!auth.match(pw, oauth.owner_token)) {
+            const html = try web_mod.loginPageHtml(allocator, "Invalid owner password.");
+            try sendResponse(writer, 403, "Forbidden", "text/html; charset=utf-8", &.{}, html, false);
+            return;
+        }
+        const sid = try sessions.create();
+        const cookie = try std.fmt.allocPrint(allocator, "eh_session={s}; Path=/web; HttpOnly; SameSite=Strict", .{sid});
+        try sendResponse(writer, 302, "Found", "text/plain", &.{
+            .{ .name = "Set-Cookie", .value = cookie },
+            .{ .name = "Location", .value = "/web/" },
+        }, "", false);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/web/logout") and std.mem.eql(u8, req.method, "POST")) {
+        sessions.deleteHeader(req.header("cookie"));
+        try sendResponse(writer, 302, "Found", "text/plain", &.{
+            .{ .name = "Set-Cookie", .value = "eh_session=; Path=/web; Max-Age=0; HttpOnly; SameSite=Strict" },
+            .{ .name = "Location", .value = "/web/" },
+        }, "", false);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/web/tasks/kill") and std.mem.eql(u8, req.method, "POST")) {
+        if (!sessions.isValidHeader(req.header("cookie"))) {
+            try sendResponse(writer, 403, "Forbidden", "text/plain", &.{}, "Unauthorized", false);
+            return;
+        }
+        const id = (try formGet(allocator, req.body, "id")) orelse "";
+        _ = svc.tasks.manageTask(allocator, null, "kill", id, null) catch {};
+        try sendResponse(writer, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
+        return;
+    }
+
+    // Streamable MCP endpoint (/mcp)
+    if (std.mem.eql(u8, req.path, "/mcp")) {
+        if (!hostAllowed(req.header("host"), rt.cfg.public_base_url)) {
+            try sendResponse(writer, 403, "Forbidden", "application/json", &.{}, "{\"error\":\"forbidden_host\"}", true);
+            return;
+        }
+        const mcp_sid = req.header("mcp-session-id");
+        var scope: []const u8 = if (mcp_sid) |s| (if (s.len > 0) s else "http-local") else "http-local";
+        if (require_oauth or oauth.static_bearer != null) {
+            const auth_hdr = req.header("authorization") orelse "";
+            const is_bearer = std.ascii.startsWithIgnoreCase(auth_hdr, "Bearer ");
+            const token = if (is_bearer) std.mem.trim(u8, auth_hdr[7..], " \t") else "";
+            if (oauth.validateBearer(token)) |owner| {
+                scope = if (mcp_sid) |s|
+                    (if (s.len > 0) try std.fmt.allocPrint(allocator, "{s}:{s}", .{ owner, s }) else owner)
+                else
+                    owner;
+            } else if (require_oauth) {
+                const www = try std.fmt.allocPrint(allocator, "Bearer error=\"invalid_token\", resource_metadata=\"{s}/.well-known/oauth-protected-resource\"", .{issuer});
+                try sendResponse(writer, 401, "Unauthorized", "application/json", &.{.{ .name = "WWW-Authenticate", .value = www }}, "{\"error\":\"unauthorized\"}", true);
+                return;
+            }
+        }
+        if (std.mem.eql(u8, req.method, "POST")) {
+            const resp = try handleMcpJsonRpc(allocator, rt, svc, scope, req.body);
+            if (resp.len == 0) {
+                try sendResponse(writer, 202, "Accepted", "application/json", &.{}, "", true);
+            } else {
+                try sendResponse(writer, 200, "OK", "application/json", &.{.{ .name = "Mcp-Session-Id", .value = scope }}, resp, true);
+            }
+            return;
+        }
+        if (std.mem.eql(u8, req.method, "DELETE")) {
+            try sendResponse(writer, 200, "OK", "text/plain", &.{}, "", true);
+            return;
+        }
+        try sendResponse(writer, 405, "Method Not Allowed", "text/plain", &.{}, "Method Not Allowed", true);
+        return;
+    }
+
+    try sendResponse(writer, 404, "Not Found", "text/plain", &.{}, "Not Found", false);
+}
+
+test "hostAllowed accepts loopback and exact public host" {
+    try std.testing.expect(hostAllowed("127.0.0.1:7676", null));
+    try std.testing.expect(hostAllowed("localhost:7676", null));
+    try std.testing.expect(!hostAllowed("evil.example.com", null));
+    try std.testing.expect(hostAllowed("space.example.com", "https://space.example.com"));
+    try std.testing.expect(hostAllowed("space.example.com:443", "https://space.example.com"));
+    try std.testing.expect(!hostAllowed("other.example.com", "https://space.example.com"));
+}

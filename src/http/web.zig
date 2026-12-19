@@ -1,0 +1,596 @@
+const std = @import("std");
+const Io = std.Io;
+const runtime_mod = @import("../core/runtime.zig");
+const shell_mod = @import("../core/shell.zig");
+const audit_mod = @import("../audit.zig");
+const files_mod = @import("../core/files.zig");
+const auth = @import("../auth.zig");
+
+const max_sessions: usize = 32;
+
+pub const SessionStore = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ids: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, io: Io) SessionStore {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    pub fn deinit(self: *SessionStore) void {
+        for (self.ids.items) |sid| self.allocator.free(sid);
+        self.ids.deinit(self.allocator);
+    }
+
+    fn lock(self: *SessionStore) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *SessionStore) void {
+        self.locked.store(false, .release);
+    }
+
+    pub fn create(self: *SessionStore) ![]const u8 {
+        var bytes: [24]u8 = undefined;
+        self.io.random(&bytes);
+        const hex = std.fmt.bytesToHex(bytes, .lower);
+        const sid = try self.allocator.dupe(u8, &hex);
+        self.lock();
+        defer self.unlock();
+        if (self.ids.items.len >= max_sessions) {
+            self.allocator.free(self.ids.orderedRemove(0));
+        }
+        try self.ids.append(self.allocator, sid);
+        return sid;
+    }
+
+    pub fn isValidHeader(self: *SessionStore, cookie_header: ?[]const u8) bool {
+        const sid = extractSessionCookie(cookie_header) orelse return false;
+        self.lock();
+        defer self.unlock();
+        for (self.ids.items) |existing| {
+            if (auth.match(sid, existing)) return true;
+        }
+        return false;
+    }
+
+    pub fn deleteHeader(self: *SessionStore, cookie_header: ?[]const u8) void {
+        const sid = extractSessionCookie(cookie_header) orelse return;
+        self.lock();
+        defer self.unlock();
+        for (self.ids.items, 0..) |existing, i| {
+            if (auth.match(sid, existing)) {
+                self.allocator.free(self.ids.orderedRemove(i));
+                return;
+            }
+        }
+    }
+};
+
+pub fn extractSessionCookie(cookie_header: ?[]const u8) ?[]const u8 {
+    const raw = cookie_header orelse return null;
+    var it = std.mem.splitScalar(u8, raw, ';');
+    while (it.next()) |part| {
+        const kv = std.mem.trim(u8, part, " \t");
+        if (std.mem.startsWith(u8, kv, "eh_session=")) {
+            return kv["eh_session=".len..];
+        }
+    }
+    return null;
+}
+
+pub fn appendHtmlEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => try out.appendSlice(allocator, "&quot;"),
+            '\'' => try out.appendSlice(allocator, "&#39;"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+pub const font_links =
+    \\<link rel="preconnect" href="https://fonts.googleapis.com">
+    \\<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    \\<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:wght@400;500&display=swap" rel="stylesheet">
+;
+
+pub const base_css =
+    \\:root{
+    \\  --color-primary:#141413;
+    \\  --color-on-primary:#faf9f5;
+    \\  --color-charcoal:#30302e;
+    \\  --color-control-dark:#262624;
+    \\  --color-canvas:#faf9f5;
+    \\  --color-surface-card:#f5f4ed;
+    \\  --color-surface-strong:#e8e6dc;
+    \\  --color-surface-dark:#141413;
+    \\  --color-hairline:#dedcd1;
+    \\  --color-hairline-strong:#c2c0b6;
+    \\  --color-hairline-dark:#3d3d3a;
+    \\  --color-ink:#141413;
+    \\  --color-ink-muted:#5e5d59;
+    \\  --color-ink-subtle:#87867f;
+    \\  --color-ink-faint:#b0aea5;
+    \\  --font-sans:'Inter',system-ui,-apple-system,sans-serif;
+    \\  --font-serif:'Source Serif 4',Georgia,serif;
+    \\  --font-mono:'JetBrains Mono',ui-monospace,SFMono-Regular,monospace;
+    \\}
+    \\*{box-sizing:border-box}
+    \\html,body{margin:0;padding:0;background:var(--color-canvas);color:var(--color-ink);font-family:var(--font-sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+    \\body{min-height:100vh;display:flex;flex-direction:column}
+    \\a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline:1.5px solid var(--color-ink);outline-offset:2px}
+    \\/* Shared buttons & pills (Anthropic Design System: 28px pills/sm, 36px primary) */
+    \\.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 18px;border-radius:10px;font-family:var(--font-sans);font-size:14px;font-weight:500;cursor:pointer;text-decoration:none;border:1px solid transparent;white-space:nowrap}
+    \\.btn-primary{background:var(--color-primary);color:var(--color-on-primary);border-color:var(--color-primary)}
+    \\.btn-primary:hover{background:var(--color-charcoal);border-color:var(--color-charcoal)}
+    \\.btn-secondary{background:var(--color-surface-strong);color:var(--color-charcoal);border-color:var(--color-hairline)}
+    \\.btn-secondary:hover{background:var(--color-hairline)}
+    \\.btn-sm{height:28px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:500;letter-spacing:.1px}
+    \\.pill{display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:9999px;background:var(--color-surface-card);border:1px solid var(--color-surface-strong);color:var(--color-charcoal);font-size:12px;line-height:18px;text-decoration:none;white-space:nowrap}
+    \\.pill-ink{display:inline-flex;align-items:center;background:var(--color-primary);border:1px solid var(--color-primary);color:var(--color-on-primary);font-family:var(--font-mono);font-size:10px;font-weight:500;letter-spacing:.35px;text-transform:uppercase;height:20px;padding:0 6px;border-radius:4px;white-space:nowrap}
+    \\.pill-tag{display:inline-flex;align-items:center;background:var(--color-surface-strong);border:1px solid var(--color-hairline);color:var(--color-charcoal);font-family:var(--font-mono);font-size:10px;letter-spacing:.3px;text-transform:uppercase;height:20px;padding:0 6px;border-radius:4px;white-space:nowrap}
+    \\.code-chip{display:inline-block;padding:1px 5px;border-radius:4px;background:var(--color-surface-strong);border:1px solid var(--color-hairline);color:var(--color-charcoal);font-family:var(--font-mono);font-size:11.5px;line-height:17px;word-break:break-all}
+    \\/* Auth pages (shared with oauth.zig) */
+    \\.auth-wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:40px 20px}
+    \\.auth-card{width:100%;max-width:420px;background:var(--color-surface-card);border:1px solid var(--color-hairline);border-radius:16px;padding:28px}
+    \\.auth-card h1{margin:14px 0 8px;font-size:24px;font-weight:700;line-height:30px;letter-spacing:-0.015em}
+    \\.auth-card p{margin:0 0 22px;font-family:var(--font-serif);font-size:15.5px;line-height:23px;color:var(--color-ink-muted)}
+    \\.err-box{margin:0 0 18px;padding:10px 12px;border-radius:8px;background:var(--color-surface-strong);border:1px solid var(--color-ink);font-size:13px;line-height:19px;color:var(--color-ink)}
+    \\.field-label{display:block;margin-bottom:6px;font-family:var(--font-mono);font-size:11px;letter-spacing:.2px;text-transform:uppercase;color:var(--color-ink-muted)}
+    \\.input{width:100%;height:36px;padding:0 12px;border-radius:8px;border:1px solid var(--color-hairline-strong);background:var(--color-canvas);color:var(--color-ink);font-family:var(--font-sans);font-size:14px;margin-bottom:14px;outline:none}
+    \\.input:focus{border-color:var(--color-ink)}
+    \\/* Compact monitor header */
+    \\.topbar{position:sticky;top:0;z-index:30;height:52px;background:var(--color-canvas);border-bottom:1px solid var(--color-hairline)}
+    \\.topbar-inner{max-width:1440px;height:100%;margin:0 auto;padding:0 20px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+    \\.top-left{display:flex;align-items:center;gap:10px;min-width:0}
+    \\.brand{display:inline-flex;align-items:center;gap:8px;text-decoration:none;color:var(--color-ink);font-size:14px;font-weight:700;letter-spacing:-0.01em;white-space:nowrap}
+    \\.brand-mark{width:22px;height:22px;border-radius:5px;display:block}
+    \\.sep{width:1px;height:18px;background:var(--color-hairline)}
+    \\.ws-chip{display:inline-flex;align-items:center;gap:6px;max-width:340px;min-width:0;height:28px;padding:0 4px 0 8px;border-radius:8px;background:var(--color-surface-card);border:1px solid var(--color-hairline)}
+    \\.ws-path{font-family:var(--font-mono);font-size:11px;color:var(--color-charcoal);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    \\.copy-btn{height:20px;padding:0 6px;border-radius:4px;border:1px solid var(--color-hairline);background:var(--color-canvas);color:var(--color-charcoal);font-family:var(--font-mono);font-size:10px;letter-spacing:.25px;text-transform:uppercase;cursor:pointer;flex-shrink:0}
+    \\.copy-btn:hover{background:var(--color-surface-strong)}
+    \\.top-right{display:flex;align-items:center;gap:6px;flex-shrink:0}
+    \\.toggle-btn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:9999px;background:var(--color-surface-card);border:1px solid var(--color-hairline);color:var(--color-charcoal);font-family:var(--font-sans);font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap}
+    \\.toggle-btn:hover{background:var(--color-surface-strong)}
+    \\.toggle-btn.active{background:var(--color-primary);border-color:var(--color-primary);color:var(--color-on-primary)}
+    \\.dot{width:6px;height:6px;border-radius:9999px;background:currentColor;opacity:.75}
+    \\/* Single hairline status ribbon */
+    \\.shell{flex:1;width:100%;max-width:1440px;margin:0 auto;display:flex;flex-direction:column}
+    \\.ribbon{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid var(--color-hairline);background:var(--color-canvas)}
+    \\.stat{padding:12px 20px;border-right:1px solid var(--color-hairline);display:flex;align-items:baseline;justify-content:space-between;gap:8px;text-decoration:none;color:var(--color-ink)}
+    \\.stat:last-child{border-right:0}
+    \\.stat:hover{background:var(--color-surface-card)}
+    \\.stat-left{display:flex;flex-direction:column;gap:2px;min-width:0}
+    \\.stat-label{font-family:var(--font-mono);font-size:10.5px;letter-spacing:.35px;text-transform:uppercase;color:var(--color-ink-muted)}
+    \\.stat-sub{font-size:12px;color:var(--color-ink-subtle);white-space:nowrap}
+    \\.stat-val{font-size:24px;font-weight:700;line-height:1;letter-spacing:-0.025em;color:var(--color-ink)}
+    \\/* Asymmetric compact monitor workspace */
+    \\.workspace{flex:1;display:grid;grid-template-columns:minmax(0,1.72fr) minmax(320px,1fr);align-items:stretch}
+    \\.pane-main{min-width:0;display:flex;flex-direction:column;border-right:1px solid var(--color-hairline)}
+    \\.pane-rail{min-width:0;background:var(--color-surface-card);display:flex;flex-direction:column}
+    \\.pane-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 20px;border-bottom:1px solid var(--color-hairline);flex-wrap:wrap}
+    \\.pane-title{margin:0;font-size:13px;font-weight:700;letter-spacing:-0.005em;color:var(--color-ink);display:flex;align-items:center;gap:8px}
+    \\.pane-count{font-family:var(--font-mono);font-size:11px;letter-spacing:.25px;text-transform:uppercase;color:var(--color-ink-subtle);font-weight:400}
+    \\.pane-count strong{color:var(--color-ink);font-weight:500}
+    \\.toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 20px;border-bottom:1px solid var(--color-hairline);background:var(--color-surface-card)}
+    \\.filter-group{display:flex;align-items:center;gap:4px}
+    \\.filter-btn{display:inline-flex;align-items:center;height:26px;padding:0 10px;border-radius:9999px;background:var(--color-canvas);border:1px solid var(--color-hairline);color:var(--color-charcoal);font-family:var(--font-sans);font-size:12px;cursor:pointer;white-space:nowrap}
+    \\.filter-btn:hover{background:var(--color-surface-strong)}
+    \\.filter-btn.active{background:var(--color-primary);border-color:var(--color-primary);color:var(--color-on-primary)}
+    \\.search-wrap{position:relative;display:flex;align-items:center}
+    \\.search-input{width:230px;max-width:100%;height:26px;padding:0 26px 0 10px;border-radius:8px;background:var(--color-canvas);border:1px solid var(--color-hairline);color:var(--color-ink);font-family:var(--font-sans);font-size:12px;outline:none}
+    \\.search-input:focus{border-color:var(--color-ink)}
+    \\.kbd-hint{position:absolute;right:6px;pointer-events:none;font-family:var(--font-mono);font-size:10px;color:var(--color-ink-subtle);border:1px solid var(--color-hairline);border-radius:3px;padding:0 3px;line-height:14px}
+    \\/* Compact audit log rows */
+    \\.log-head{display:grid;grid-template-columns:138px minmax(110px,140px) minmax(80px,120px) minmax(0,1fr);gap:10px;padding:6px 20px;border-bottom:1px solid var(--color-hairline-strong);font-family:var(--font-mono);font-size:10px;letter-spacing:.3px;text-transform:uppercase;color:var(--color-ink-muted);background:var(--color-canvas)}
+    \\.log-list{display:flex;flex-direction:column}
+    \\.log-row{border-bottom:1px solid var(--color-hairline);background:var(--color-canvas)}
+    \\.log-row.err{background:var(--color-surface-card)}
+    \\.log-row summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:138px minmax(110px,140px) minmax(80px,120px) minmax(0,1fr);gap:10px;align-items:center;padding:7px 20px;font-size:12px;line-height:18px}
+    \\.log-row summary::-webkit-details-marker{display:none}
+    \\.log-row summary:hover{background:var(--color-surface-strong)}
+    \\.log-row[open] summary{border-bottom:1px dashed var(--color-hairline);background:var(--color-surface-card)}
+    \\.log-ts{font-family:var(--font-mono);font-size:10.5px;color:var(--color-ink-subtle);white-space:nowrap}
+    \\.log-tool{display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden}
+    \\.log-tool .name{font-family:var(--font-mono);font-size:11.5px;font-weight:500;color:var(--color-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    \\.log-sess{font-family:var(--font-mono);font-size:10.5px;color:var(--color-ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    \\.log-prev{font-family:var(--font-mono);font-size:11px;color:var(--color-charcoal);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    \\.log-body{padding:10px 20px 12px;display:grid;grid-template-columns:1fr 1fr;gap:10px;background:var(--color-surface-card)}
+    \\.kv-label{font-family:var(--font-mono);font-size:10px;letter-spacing:.3px;text-transform:uppercase;color:var(--color-ink-muted);margin-bottom:4px}
+    \\pre{margin:0;padding:8px 10px;border-radius:6px;background:var(--color-canvas);border:1px solid var(--color-hairline);font-family:var(--font-mono);font-size:11px;line-height:16px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;color:var(--color-charcoal)}
+    \\/* Right rail compact sections */
+    \\.rail-sec{border-bottom:1px solid var(--color-hairline)}
+    \\.rail-sec:last-child{border-bottom:0}
+    \\.rail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 16px;border-bottom:1px solid var(--color-hairline);background:var(--color-surface-card)}
+    \\.rail-body{padding:0}
+    \\.empty-sm{margin:0;padding:12px 16px;font-family:var(--font-serif);font-size:13.5px;line-height:19px;color:var(--color-ink-muted)}
+    \\.task-row{padding:8px 16px;border-bottom:1px solid var(--color-hairline);display:flex;flex-direction:column;gap:4px;background:var(--color-canvas)}
+    \\.task-row:last-child{border-bottom:0}
+    \\.task-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+    \\.task-meta{display:flex;align-items:center;gap:6px;min-width:0}
+    \\.task-cmd{font-family:var(--font-mono);font-size:11px;color:var(--color-charcoal);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    \\.task-sess{font-family:var(--font-mono);font-size:10px;color:var(--color-ink-subtle)}
+    \\.plan-card{padding:10px 16px;border-bottom:1px solid var(--color-hairline);background:var(--color-canvas)}
+    \\.plan-card:last-child{border-bottom:0}
+    \\.plan-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:6px}
+    \\.plan-goal{margin:0;font-size:13px;font-weight:600;line-height:18px;color:var(--color-ink)}
+    \\.plan-progress{height:2px;width:100%;background:var(--color-surface-strong);margin-bottom:8px;overflow:hidden}
+    \\.plan-progress-fill{height:100%;background:var(--color-primary)}
+    \\.plan-steps{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+    \\.plan-steps li{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--color-charcoal)}
+    \\.mem-table{width:100%;border-collapse:collapse;font-size:11.5px}
+    \\.mem-table th{padding:6px 16px;text-align:left;font-family:var(--font-mono);font-size:10px;font-weight:400;letter-spacing:.3px;text-transform:uppercase;color:var(--color-ink-muted);border-bottom:1px solid var(--color-hairline);background:var(--color-canvas)}
+    \\.mem-table td{padding:6px 16px;border-bottom:1px solid var(--color-hairline);background:var(--color-canvas);font-family:var(--font-mono);color:var(--color-charcoal);vertical-align:middle}
+    \\.mem-table tr:last-child td{border-bottom:0}
+    \\.mem-table td.num,.mem-table th.num{text-align:right;white-space:nowrap}
+    \\/* Footer band */
+    \\.footer{background:var(--color-surface-dark);color:var(--color-ink-subtle);margin-top:auto}
+    \\.footer-inner{max-width:1440px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;line-height:18px;border-top:1px solid var(--color-hairline-dark)}
+    \\.footer-inner .label{font-family:var(--font-mono);font-size:10.5px;letter-spacing:.3px;text-transform:uppercase;color:var(--color-ink-faint)}
+    \\@media(max-width:1080px){
+    \\  .workspace{grid-template-columns:1fr}
+    \\  .pane-main{border-right:0;border-bottom:1px solid var(--color-hairline)}
+    \\  .log-body{grid-template-columns:1fr}
+    \\}
+    \\@media(max-width:768px){
+    \\  .topbar{height:auto;padding:8px 0}
+    \\  .topbar-inner{flex-wrap:wrap}
+    \\  .ws-chip{max-width:100%;order:3;width:100%}
+    \\  .sep,.hide-sm{display:none}
+    \\  .ribbon{grid-template-columns:repeat(2,minmax(0,1fr))}
+    \\  .stat:nth-child(2){border-right:0}
+    \\  .stat:nth-child(-n+2){border-bottom:1px solid var(--color-hairline)}
+    \\  .log-head{display:none}
+    \\  .log-row summary{grid-template-columns:1fr auto;gap:4px 8px}
+    \\  .log-ts{grid-column:1;font-size:10px}
+    \\  .log-sess{grid-column:2;text-align:right}
+    \\  .log-tool{grid-column:1/-1}
+    \\  .log-prev{grid-column:1/-1}
+    \\  .search-input{width:100%}
+    \\}
+;
+
+pub fn loginPageHtml(allocator: std.mem.Allocator, err_msg: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+        "<title>Extra Hands — Audit Login</title>");
+    try out.appendSlice(allocator, font_links);
+    try out.appendSlice(allocator, "<style>");
+    try out.appendSlice(allocator, base_css);
+    try out.appendSlice(allocator, "</style></head><body>" ++
+        "<main class=\"auth-wrap\"><section class=\"auth-card\">" ++
+        "<span class=\"pill-ink\">Monitor Console</span>" ++
+        "<h1>Extra Hands</h1>" ++
+        "<p>Sign in with your owner password to monitor background tasks, session plans, memory, and live tool calls.</p>");
+    if (err_msg.len > 0) {
+        try out.appendSlice(allocator, "<div class=\"err-box\" role=\"alert\">");
+        try appendHtmlEscaped(allocator, &out, err_msg);
+        try out.appendSlice(allocator, "</div>");
+    }
+    try out.appendSlice(allocator,
+        "<form method=\"POST\" action=\"/web/login\">" ++
+        "<label class=\"field-label\" for=\"password\">Owner password</label>" ++
+        "<input class=\"input\" id=\"password\" type=\"password\" name=\"password\" placeholder=\"Enter owner password\" autofocus required>" ++
+        "<button class=\"btn btn-primary\" type=\"submit\" style=\"width:100%\">Sign in</button>" ++
+        "</form></section></main>" ++
+        "<footer class=\"footer\"><div class=\"footer-inner\">" ++
+        "<span class=\"label\">Extra Hands &middot; Local MCP Server</span>" ++
+        "<span>Session cookies are invalidated on sign out.</span>" ++
+        "</div></footer></body></html>",
+    );
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendTruncated(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8, max_len: usize) !void {
+    if (s.len <= max_len) {
+        try appendHtmlEscaped(allocator, out, s);
+    } else {
+        const cut = files_mod.utf8Floor(s, max_len);
+        try appendHtmlEscaped(allocator, out, s[0..cut]);
+        try out.appendSlice(allocator, "…");
+    }
+}
+
+pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tasks: *shell_mod.TaskManager) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+        "<title>Extra Hands — Monitor</title>");
+    try out.appendSlice(allocator, font_links);
+    try out.appendSlice(allocator, "<style>");
+    try out.appendSlice(allocator, base_css);
+    try out.appendSlice(allocator, "</style></head><body>");
+
+    // Snapshot counts briefly without holding locks during formatting.
+    var total_tasks: usize = 0;
+    var running_tasks: usize = 0;
+    {
+        tasks.lock();
+        defer tasks.unlock();
+        total_tasks = tasks.tasks.items.len;
+        for (tasks.tasks.items) |t| {
+            if (std.mem.eql(u8, t.status, "running")) running_tasks += 1;
+        }
+    }
+    var total_plans: usize = 0;
+    var total_steps: usize = 0;
+    var done_steps_all: usize = 0;
+    var total_mem_keys: usize = 0;
+    var total_mem_bytes: usize = 0;
+    {
+        rt.lock();
+        defer rt.unlock();
+        total_plans = rt.plans.items.len;
+        for (rt.plans.items) |p| {
+            total_steps += p.steps.len;
+            for (p.steps) |s| {
+                if (std.mem.eql(u8, s.status, "done")) done_steps_all += 1;
+            }
+        }
+        total_mem_keys = rt.memories.items.len;
+        for (rt.memories.items) |m| total_mem_bytes += m.raw_json.len;
+    }
+    var total_calls: usize = 0;
+    var error_calls: usize = 0;
+    {
+        rt.audit.lock();
+        defer rt.audit.unlock();
+        total_calls = rt.audit.entries.items.len;
+        for (rt.audit.entries.items) |e| {
+            if (e.is_error) error_calls += 1;
+        }
+    }
+
+    // Sticky compact top bar
+    try out.appendSlice(allocator,
+        "<header class=\"topbar\"><div class=\"topbar-inner\">" ++
+        "<div class=\"top-left\">" ++
+        "<a class=\"brand\" href=\"/web/\"><img class=\"brand-mark\" src=\"/icon.svg\" alt=\"\">Extra Hands</a>" ++
+        "<span class=\"sep\"></span>" ++
+        "<span class=\"ws-chip\" title=\"Active workspace\"><span class=\"ws-path\" id=\"ws-path\">",
+    );
+    try appendHtmlEscaped(allocator, &out, rt.workspace);
+    const top_badges = try std.fmt.allocPrint(
+        allocator,
+        "</span><button class=\"copy-btn\" id=\"copy-ws\" type=\"button\">Copy</button></span>" ++
+        "<span class=\"pill-tag hide-sm\">Sandbox: {s}</span>" ++
+        "<span class=\"pill-tag hide-sm\">YOLO: {}</span>" ++
+        "</div><div class=\"top-right\">" ++
+        "<button class=\"toggle-btn\" id=\"refresh-toggle\" type=\"button\" title=\"Toggle 10s auto-refresh\"><span class=\"dot\"></span>Auto 10s</button>" ++
+        "<button class=\"btn btn-secondary btn-sm\" id=\"refresh-now\" type=\"button\" title=\"Refresh now\">Refresh</button>" ++
+        "<form method=\"POST\" action=\"/web/logout\" style=\"margin:0\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Sign out</button></form>" ++
+        "</div></div></header>",
+        .{ rt.sandbox_mode.str(), rt.yolo },
+    );
+    defer allocator.free(top_badges);
+    try out.appendSlice(allocator, top_badges);
+
+    // Compact 4-cell hairline status ribbon
+    const ribbon = try std.fmt.allocPrint(
+        allocator,
+        "<div class=\"shell\"><nav class=\"ribbon\" aria-label=\"Live summary\">" ++
+        "<a class=\"stat\" href=\"#tasks\"><span class=\"stat-left\"><span class=\"stat-label\">Tasks</span><span class=\"stat-sub\">{d} running</span></span><span class=\"stat-val\">{d}</span></a>" ++
+        "<a class=\"stat\" href=\"#plans\"><span class=\"stat-left\"><span class=\"stat-label\">Plans</span><span class=\"stat-sub\">{d} / {d} steps done</span></span><span class=\"stat-val\">{d}</span></a>" ++
+        "<a class=\"stat\" href=\"#memory\"><span class=\"stat-left\"><span class=\"stat-label\">Memory</span><span class=\"stat-sub\">{d} bytes</span></span><span class=\"stat-val\">{d}</span></a>" ++
+        "<a class=\"stat\" href=\"#audit\"><span class=\"stat-left\"><span class=\"stat-label\">Tool Calls</span><span class=\"stat-sub\">{d} errors</span></span><span class=\"stat-val\">{d}</span></a>" ++
+        "</nav><main class=\"workspace\">",
+        .{ running_tasks, total_tasks, done_steps_all, total_steps, total_plans, total_mem_bytes, total_mem_keys, error_calls, total_calls },
+    );
+    defer allocator.free(ribbon);
+    try out.appendSlice(allocator, ribbon);
+
+    // LEFT MAIN PANE: Tool Calls live stream
+    {
+        rt.audit.lock();
+        defer rt.audit.unlock();
+
+        const head = try std.fmt.allocPrint(
+            allocator,
+            "<section class=\"pane-main\" id=\"audit\">" ++
+            "<div class=\"pane-head\"><h1 class=\"pane-title\">Recent Tool Calls <span class=\"pane-count\"><strong id=\"audit-shown\">{d}</strong> / {d}</span></h1>" ++
+            "<span class=\"pane-count\">Click a row to inspect</span></div>" ++
+            "<div class=\"toolbar\">" ++
+            "<div class=\"filter-group\" role=\"group\" aria-label=\"Filter tool calls\">" ++
+            "<button class=\"filter-btn active\" type=\"button\" data-filter=\"all\">All</button>" ++
+            "<button class=\"filter-btn\" type=\"button\" data-filter=\"err\">Errors ({d})</button>" ++
+            "<button class=\"filter-btn\" type=\"button\" data-filter=\"ok\">OK</button></div>" ++
+            "<div class=\"search-wrap\"><input class=\"search-input\" id=\"audit-search\" type=\"search\" placeholder=\"Filter tool, session, args...\"><span class=\"kbd-hint\">/</span></div>" ++
+            "</div>",
+            .{ rt.audit.entries.items.len, rt.audit.entries.items.len, error_calls },
+        );
+        defer allocator.free(head);
+        try out.appendSlice(allocator, head);
+
+        if (rt.audit.entries.items.len == 0) {
+            try out.appendSlice(allocator, "<p class=\"empty-sm\">No tool calls recorded yet. Activity from connected MCP clients appears here automatically.</p>");
+        } else {
+            try out.appendSlice(allocator,
+                "<div class=\"log-head\"><span>Time (UTC)</span><span>Tool</span><span>Session</span><span>Args</span></div>" ++
+                "<div class=\"log-list\" id=\"audit-list\">",
+            );
+            var i: usize = rt.audit.entries.items.len;
+            while (i > 0) {
+                i -= 1;
+                const e = rt.audit.entries.items[i];
+                const ts_str = try audit_mod.formatIsoUtc(allocator, e.ts);
+                defer allocator.free(ts_str);
+                try out.appendSlice(allocator, if (e.is_error) "<details class=\"log-row err\" data-state=\"err\"><summary><span class=\"log-ts\">" else "<details class=\"log-row\" data-state=\"ok\"><summary><span class=\"log-ts\">");
+                try appendHtmlEscaped(allocator, &out, ts_str);
+                try out.appendSlice(allocator, if (e.is_error) "</span><span class=\"log-tool\"><span class=\"pill-ink\">ERR</span><span class=\"name\">" else "</span><span class=\"log-tool\"><span class=\"name\">");
+                try appendHtmlEscaped(allocator, &out, e.tool);
+                try out.appendSlice(allocator, "</span></span><span class=\"log-sess\">");
+                try appendHtmlEscaped(allocator, &out, e.session);
+                try out.appendSlice(allocator, "</span><span class=\"log-prev\">");
+                try appendTruncated(allocator, &out, e.args, 120);
+                try out.appendSlice(allocator, "</span></summary><div class=\"log-body\"><div><div class=\"kv-label\">Arguments</div><pre>");
+                try appendHtmlEscaped(allocator, &out, e.args);
+                const out_lbl = try std.fmt.allocPrint(allocator, "</pre></div><div><div class=\"kv-label\">Output ({d} B)</div><pre>", .{e.output.len});
+                defer allocator.free(out_lbl);
+                try out.appendSlice(allocator, out_lbl);
+                try appendHtmlEscaped(allocator, &out, e.output);
+                try out.appendSlice(allocator, "</pre></div></div></details>");
+            }
+            try out.appendSlice(allocator, "</div>");
+        }
+        try out.appendSlice(allocator, "</section>");
+    }
+
+    // RIGHT RAIL: Tasks, Plans, Session Memory
+    try out.appendSlice(allocator, "<aside class=\"pane-rail\">");
+
+    // 1. Background Tasks
+    {
+        tasks.lock();
+        defer tasks.unlock();
+        const th = try std.fmt.allocPrint(
+            allocator,
+            "<section class=\"rail-sec\" id=\"tasks\"><div class=\"rail-head\">" ++
+            "<h2 class=\"pane-title\">Background Tasks</h2>" ++
+            "<span class=\"pane-count\"><strong>{d}</strong> / {d} running</span></div><div class=\"rail-body\">",
+            .{ running_tasks, tasks.tasks.items.len },
+        );
+        defer allocator.free(th);
+        try out.appendSlice(allocator, th);
+        if (tasks.tasks.items.len == 0) {
+            try out.appendSlice(allocator, "<p class=\"empty-sm\">No background tasks.</p>");
+        } else {
+            var ti: usize = tasks.tasks.items.len;
+            while (ti > 0) {
+                ti -= 1;
+                const t = tasks.tasks.items[ti];
+                const is_run = std.mem.eql(u8, t.status, "running");
+                try out.appendSlice(allocator, "<div class=\"task-row\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
+                try appendHtmlEscaped(allocator, &out, t.id);
+                try out.appendSlice(allocator, if (is_run) "</span><span class=\"pill-ink\">" else "</span><span class=\"pill-tag\">");
+                try appendHtmlEscaped(allocator, &out, t.status);
+                try out.appendSlice(allocator, "</span></span>");
+                if (is_run) {
+                    try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/tasks/kill\" style=\"margin:0\"><input type=\"hidden\" name=\"id\" value=\"");
+                    try appendHtmlEscaped(allocator, &out, t.id);
+                    try out.appendSlice(allocator, "\"><button class=\"btn btn-primary btn-sm\" style=\"height:22px;padding:0 8px;font-size:11px\" type=\"submit\">Kill</button></form>");
+                }
+                try out.appendSlice(allocator, "</div><div class=\"task-cmd\" title=\"");
+                try appendHtmlEscaped(allocator, &out, t.command);
+                try out.appendSlice(allocator, "\">");
+                try appendTruncated(allocator, &out, t.command, 96);
+                try out.appendSlice(allocator, "</div><div class=\"task-sess\">");
+                try appendHtmlEscaped(allocator, &out, t.session);
+                try out.appendSlice(allocator, "</div></div>");
+            }
+        }
+        try out.appendSlice(allocator, "</div></section>");
+    }
+
+    // 2. Active Plans & 3. Session Memory
+    {
+        rt.lock();
+        defer rt.unlock();
+
+        const ph = try std.fmt.allocPrint(
+            allocator,
+            "<section class=\"rail-sec\" id=\"plans\"><div class=\"rail-head\">" ++
+            "<h2 class=\"pane-title\">Active Plans</h2>" ++
+            "<span class=\"pane-count\"><strong>{d}</strong></span></div><div class=\"rail-body\">",
+            .{rt.plans.items.len},
+        );
+        defer allocator.free(ph);
+        try out.appendSlice(allocator, ph);
+        if (rt.plans.items.len == 0) {
+            try out.appendSlice(allocator, "<p class=\"empty-sm\">No active plans.</p>");
+        } else {
+            for (rt.plans.items) |p| {
+                var done_s: usize = 0;
+                for (p.steps) |s| {
+                    if (std.mem.eql(u8, s.status, "done")) done_s += 1;
+                }
+                const pct: usize = if (p.steps.len == 0) 0 else (done_s * 100) / p.steps.len;
+                try out.appendSlice(allocator, "<div class=\"plan-card\"><div class=\"plan-top\"><h3 class=\"plan-goal\">");
+                try appendHtmlEscaped(allocator, &out, p.goal);
+                const pt = try std.fmt.allocPrint(
+                    allocator,
+                    "</h3><span class=\"pane-count\">{d}/{d}</span></div>" ++
+                    "<div class=\"plan-progress\"><div class=\"plan-progress-fill\" style=\"width:{d}%\"></div></div>" ++
+                    "<ul class=\"plan-steps\">",
+                    .{ done_s, p.steps.len, pct },
+                );
+                defer allocator.free(pt);
+                try out.appendSlice(allocator, pt);
+                for (p.steps) |s| {
+                    const is_done = std.mem.eql(u8, s.status, "done");
+                    try out.appendSlice(allocator, if (is_done) "<li><span class=\"pill-ink\">" else "<li><span class=\"pill-tag\">");
+                    try appendHtmlEscaped(allocator, &out, s.status);
+                    try out.appendSlice(allocator, "</span><span>");
+                    try appendHtmlEscaped(allocator, &out, s.title);
+                    try out.appendSlice(allocator, "</span></li>");
+                }
+                try out.appendSlice(allocator, "</ul></div>");
+            }
+        }
+        try out.appendSlice(allocator, "</div></section>");
+
+        const mh = try std.fmt.allocPrint(
+            allocator,
+            "<section class=\"rail-sec\" id=\"memory\"><div class=\"rail-head\">" ++
+            "<h2 class=\"pane-title\">Session Memory</h2>" ++
+            "<span class=\"pane-count\"><strong>{d}</strong> keys</span></div><div class=\"rail-body\">",
+            .{rt.memories.items.len},
+        );
+        defer allocator.free(mh);
+        try out.appendSlice(allocator, mh);
+        if (rt.memories.items.len == 0) {
+            try out.appendSlice(allocator, "<p class=\"empty-sm\">No session memory keys.</p>");
+        } else {
+            try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Scope</th><th>Key</th><th class=\"num\">Bytes</th></tr></thead><tbody>");
+            for (rt.memories.items) |m| {
+                try out.appendSlice(allocator, "<tr><td>");
+                try appendHtmlEscaped(allocator, &out, m.scope);
+                try out.appendSlice(allocator, "</td><td>");
+                try appendHtmlEscaped(allocator, &out, m.key);
+                const sz = try std.fmt.allocPrint(allocator, "</td><td class=\"num\">{d}</td></tr>", .{m.raw_json.len});
+                defer allocator.free(sz);
+                try out.appendSlice(allocator, sz);
+            }
+            try out.appendSlice(allocator, "</tbody></table>");
+        }
+        try out.appendSlice(allocator, "</div></section>");
+    }
+
+    try out.appendSlice(allocator,
+        "</aside></main></div>" ++
+        "<footer class=\"footer\"><div class=\"footer-inner\">" ++
+        "<span class=\"label\">Extra Hands &middot; Monitor Console</span>" ++
+        "<span>Latest 200 tool calls &middot; Newest first &middot; UTC</span>" ++
+        "</div></footer>" ++
+        "<script>" ++
+        "(function(){" ++
+        "var q=document.getElementById('audit-search'),btns=document.querySelectorAll('[data-filter]'),rows=document.querySelectorAll('#audit-list .log-row'),shown=document.getElementById('audit-shown'),mode='all';" ++
+        "function apply(){var term=(q?q.value:'').toLowerCase(),n=0;rows.forEach(function(r){var okMode=mode==='all'||r.dataset.state===mode;var okText=!term||r.textContent.toLowerCase().indexOf(term)!==-1;var vis=okMode&&okText;r.style.display=vis?'':'none';if(vis)n++;});if(shown)shown.textContent=n;}" ++
+        "if(q){q.addEventListener('input',apply);document.addEventListener('keydown',function(ev){if(ev.key==='/'&&document.activeElement!==q&&document.activeElement.tagName!=='INPUT'){ev.preventDefault();q.focus();}else if(ev.key==='Escape'&&document.activeElement===q){q.value='';apply();q.blur();}});}" ++
+        "btns.forEach(function(b){b.addEventListener('click',function(){btns.forEach(function(x){x.classList.remove('active');});b.classList.add('active');mode=b.dataset.filter;apply();});});" ++
+        "var cb=document.getElementById('copy-ws'),ws=document.getElementById('ws-path');" ++
+        "if(cb&&ws&&navigator.clipboard){cb.addEventListener('click',function(){navigator.clipboard.writeText(ws.textContent).then(function(){cb.textContent='Copied';setTimeout(function(){cb.textContent='Copy';},1200);});});}" ++
+        "var rf=document.getElementById('refresh-now');if(rf)rf.addEventListener('click',function(){location.reload();});" ++
+        "var rb=document.getElementById('refresh-toggle'),timer=null,key='eh_auto_refresh';" ++
+        "function setAuto(on){localStorage.setItem(key,on?'1':'0');if(rb){rb.classList.toggle('active',on);rb.innerHTML='<span class=\"dot\"></span>'+(on?'Auto 10s':'Paused');}if(timer){clearInterval(timer);timer=null;}if(on){timer=setInterval(function(){if(!document.querySelector('#audit-list details[open]')&&document.activeElement!==q){location.reload();}},10000);}}" ++
+        "if(rb){rb.addEventListener('click',function(){setAuto(localStorage.getItem(key)!=='1');});setAuto(localStorage.getItem(key)==='1');}" ++
+        "})();</script></body></html>",
+    );
+    return out.toOwnedSlice(allocator);
+}
+
+pub const icon_svg =
+    \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#141413"/><path d="M22 44V26a3 3 0 0 1 6 0v8m0-12a3 3 0 0 1 6 0v12m0-9a3 3 0 0 1 6 0v12m0-6a3 3 0 0 1 6 0v13c0 8-6 14-14 14h-2c-8 0-14-6-14-14v-6a3 3 0 0 1 6 0" fill="none" stroke="#faf9f5" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="48" cy="14" r="4" fill="#faf9f5"/></svg>
+;
