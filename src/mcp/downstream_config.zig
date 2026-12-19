@@ -252,7 +252,7 @@ pub fn parseJsonWithEnv(allocator: std.mem.Allocator, bytes: []const u8, env_opt
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidConfig;
-    const servers_val = parsed.value.object.get("servers") orelse return Config.empty();
+    const servers_val = parsed.value.object.get("servers") orelse parsed.value.object.get("mcpServers") orelse return Config.empty();
     if (servers_val != .object) return error.InvalidConfig;
 
     var list: std.ArrayList(ServerSpec) = .empty;
@@ -475,4 +475,16 @@ test "load returns empty config when file missing" {
     var cfg = try load(a, io, &env);
     defer cfg.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), cfg.servers.len);
+}
+
+test "parseJson accepts mcpServers fallback key" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"mcpServers":{"demo":{"command":"python","args":["srv.py"]}}}
+    ;
+    var cfg = try parseJson(a, raw);
+    defer cfg.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), cfg.servers.len);
+    try std.testing.expectEqualStrings("demo", cfg.servers[0].name);
+    try std.testing.expectEqualStrings("python", cfg.servers[0].command);
 }
