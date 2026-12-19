@@ -30,6 +30,7 @@ comptime {
     _ = @import("core/runtime.zig");
     _ = @import("tools/registry.zig");
     _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/downstream_config.zig");
     _ = @import("http/oauth.zig");
     _ = @import("http/web.zig");
     _ = @import("http/server.zig");
