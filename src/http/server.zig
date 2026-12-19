@@ -535,7 +535,7 @@ fn handleRequest(
             .{ .name = "Referrer-Policy", .value = "no-referrer" },
         };
         if (sessions.isValidHeader(req.header("cookie"))) {
-            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks);
+            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks, svc.gateway);
             try sendResponse(writer, 200, "OK", "text/html; charset=utf-8", &sec_hdrs, html, false);
         } else {
             const html = try web_mod.loginPageHtml(allocator, "");

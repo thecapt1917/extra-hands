@@ -4,6 +4,7 @@ const runtime_mod = @import("../core/runtime.zig");
 const shell_mod = @import("../core/shell.zig");
 const audit_mod = @import("../audit.zig");
 const files_mod = @import("../core/files.zig");
+const gateway_mod = @import("../mcp/gateway.zig");
 const auth = @import("../auth.zig");
 
 const max_sessions: usize = 32;
@@ -302,7 +303,7 @@ fn appendTruncated(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []c
     }
 }
 
-pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tasks: *shell_mod.TaskManager) ![]u8 {
+pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tasks: *shell_mod.TaskManager, gateway: ?*gateway_mod.Gateway) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -562,6 +563,44 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
                 const sz = try std.fmt.allocPrint(allocator, "</td><td class=\"num\">{d}</td></tr>", .{m.raw_json.len});
                 defer allocator.free(sz);
                 try out.appendSlice(allocator, sz);
+            }
+            try out.appendSlice(allocator, "</tbody></table>");
+        }
+        try out.appendSlice(allocator, "</div></section>");
+    }
+
+    // 4. External MCP Servers (compact status list)
+    {
+        const snaps: []gateway_mod.StatusSnapshot = if (gateway) |gw|
+            try gw.statusSnapshots(allocator)
+        else
+            &.{};
+        defer {
+            for (snaps) |s| allocator.free(s.name);
+            if (snaps.len > 0) allocator.free(snaps);
+        }
+        const eh = try std.fmt.allocPrint(
+            allocator,
+            "<section class=\"rail-sec\" id=\"ext-mcp\"><div class=\"rail-head\">" ++
+            "<h2 class=\"pane-title\">External MCP</h2>" ++
+            "<span class=\"pane-count\"><strong>{d}</strong></span></div><div class=\"rail-body\">",
+            .{snaps.len},
+        );
+        defer allocator.free(eh);
+        try out.appendSlice(allocator, eh);
+        if (snaps.len == 0) {
+            try out.appendSlice(allocator, "<p class=\"empty-sm\">No external MCP servers configured.</p>");
+        } else {
+            try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Server</th><th>Status</th><th class=\"num\">Tools</th></tr></thead><tbody>");
+            for (snaps) |s| {
+                const is_up = std.mem.eql(u8, s.state, "up");
+                try out.appendSlice(allocator, "<tr><td>");
+                try appendHtmlEscaped(allocator, &out, s.name);
+                try out.appendSlice(allocator, if (is_up) "</td><td><span class=\"pill-ink\">" else "</td><td><span class=\"pill-tag\">");
+                try appendHtmlEscaped(allocator, &out, s.state);
+                const tc = try std.fmt.allocPrint(allocator, "</span></td><td class=\"num\">{d}</td></tr>", .{s.tool_count});
+                defer allocator.free(tc);
+                try out.appendSlice(allocator, tc);
             }
             try out.appendSlice(allocator, "</tbody></table>");
         }
