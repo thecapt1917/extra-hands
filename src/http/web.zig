@@ -591,11 +591,13 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
         if (snaps.len == 0) {
             try out.appendSlice(allocator, "<p class=\"empty-sm\">No external MCP servers configured.</p>");
         } else {
-            try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Server</th><th>Status</th><th class=\"num\">Tools</th></tr></thead><tbody>");
+            try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Server</th><th>Type</th><th>Status</th><th class=\"num\">Tools</th></tr></thead><tbody>");
             for (snaps) |s| {
                 const is_up = std.mem.eql(u8, s.state, "up");
                 try out.appendSlice(allocator, "<tr><td>");
                 try appendHtmlEscaped(allocator, &out, s.name);
+                try out.appendSlice(allocator, "</td><td>");
+                try appendHtmlEscaped(allocator, &out, s.transport);
                 try out.appendSlice(allocator, if (is_up) "</td><td><span class=\"pill-ink\">" else "</td><td><span class=\"pill-tag\">");
                 try appendHtmlEscaped(allocator, &out, s.state);
                 const tc = try std.fmt.allocPrint(allocator, "</span></td><td class=\"num\">{d}</td></tr>", .{s.tool_count});

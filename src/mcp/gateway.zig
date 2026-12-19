@@ -3,6 +3,7 @@ const Io = std.Io;
 const config = @import("../config.zig");
 const version = @import("../version.zig");
 const downstream_config = @import("downstream_config.zig");
+const http_transport = @import("http_transport.zig");
 
 const max_line_bytes: usize = 4 * 1024 * 1024;
 
@@ -25,6 +26,7 @@ pub const ToolMeta = struct {
 
 pub const StatusSnapshot = struct {
     name: []const u8,
+    transport: []const u8, // "stdio" | "http" | "sse"
     state: []const u8, // "up" | "down" | "disabled"
     tool_count: usize,
 };
@@ -95,13 +97,19 @@ const TimeoutCtx = struct {
     }
 };
 
+const TransportState = union(enum) {
+    stdio: ?std.process.Child,
+    streamable_http: http_transport.StreamableHttpTransport,
+    sse_unimplemented,
+};
+
 const Client = struct {
     allocator: std.mem.Allocator,
     io: Io,
     parent_env: *const std.process.Environ.Map,
     spec: downstream_config.ServerSpec,
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    child: ?std.process.Child = null,
+    transport: TransportState = .{ .stdio = null },
     next_id: u64 = 1,
     tools: std.ArrayList(ToolMeta) = .empty,
     state: ClientState = .down,
@@ -122,9 +130,17 @@ const Client = struct {
     }
 
     fn disconnectLocked(self: *Client, already_killed: bool) void {
-        if (self.child) |*c| {
-            if (!already_killed) c.kill(self.io);
-            self.child = null;
+        switch (self.transport) {
+            .stdio => |*child_opt| {
+                if (child_opt.*) |*c| {
+                    if (!already_killed) c.kill(self.io);
+                    child_opt.* = null;
+                }
+            },
+            .streamable_http => |*ht| {
+                ht.close();
+            },
+            .sse_unimplemented => {},
         }
         self.state = if (self.spec.enabled) .down else .disabled;
     }
@@ -152,93 +168,139 @@ const Client = struct {
         try w.interface.flush();
     }
 
-    fn requestLocked(self: *Client, arena: std.mem.Allocator, expected_id: u64, payload: []const u8) !std.json.Parsed(std.json.Value) {
-        const c = &(self.child orelse return error.DownstreamClosed);
-        const sin = c.stdin orelse return error.DownstreamClosed;
-        const sout = c.stdout orelse return error.DownstreamClosed;
+    fn requestLocked(self: *Client, arena: std.mem.Allocator, expected_id: u64, payload: []const u8, is_initialize: bool) !std.json.Parsed(std.json.Value) {
+        switch (self.transport) {
+            .stdio => |*child_opt| {
+                const c = &(child_opt.* orelse return error.DownstreamClosed);
+                const sin = c.stdin orelse return error.DownstreamClosed;
+                const sout = c.stdout orelse return error.DownstreamClosed;
 
-        var tctx = TimeoutCtx{
-            .io = self.io,
-            .child = c,
-            .timeout_ms = self.spec.timeout_ms,
-        };
-        const wt = std.Thread.spawn(.{}, TimeoutCtx.run, .{&tctx}) catch null;
+                var tctx = TimeoutCtx{
+                    .io = self.io,
+                    .child = c,
+                    .timeout_ms = self.spec.timeout_ms,
+                };
+                const wt = std.Thread.spawn(.{}, TimeoutCtx.run, .{&tctx}) catch null;
 
-        self.writeJsonLine(sin, payload) catch |err| {
-            tctx.done.store(true, .release);
-            if (wt) |t| t.join();
-            self.disconnectLocked(tctx.killed);
-            return if (tctx.fired.load(.acquire)) error.DownstreamTimeout else err;
-        };
+                self.writeJsonLine(sin, payload) catch |err| {
+                    tctx.done.store(true, .release);
+                    if (wt) |t| t.join();
+                    self.disconnectLocked(tctx.killed);
+                    return if (tctx.fired.load(.acquire)) error.DownstreamTimeout else err;
+                };
 
-        var rbuf: [16 * 1024]u8 = undefined;
-        var r: Io.File.Reader = .init(sout, self.io, &rbuf);
-        var line_buf: std.ArrayList(u8) = .empty;
-        defer line_buf.deinit(arena);
+                var rbuf: [16 * 1024]u8 = undefined;
+                var r: Io.File.Reader = .init(sout, self.io, &rbuf);
+                var line_buf: std.ArrayList(u8) = .empty;
+                defer line_buf.deinit(arena);
 
-        while (true) {
-            line_buf.clearRetainingCapacity();
-            const got = readLine(&r.interface, arena, &line_buf, max_line_bytes) catch {
+                while (true) {
+                    line_buf.clearRetainingCapacity();
+                    const got = readLine(&r.interface, arena, &line_buf, max_line_bytes) catch {
+                        tctx.done.store(true, .release);
+                        if (wt) |t| t.join();
+                        self.disconnectLocked(tctx.killed);
+                        return if (tctx.fired.load(.acquire)) error.DownstreamTimeout else error.DownstreamClosed;
+                    };
+                    const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch {
+                            if (!got) break;
+                            continue;
+                        };
+                        if (parsed.value == .object) {
+                            if (parsed.value.object.get("id")) |idv| {
+                                const match = switch (idv) {
+                                    .integer => |n| n >= 0 and @as(u64, @intCast(n)) == expected_id,
+                                    else => false,
+                                };
+                                if (match) {
+                                    tctx.done.store(true, .release);
+                                    if (wt) |t| t.join();
+                                    return parsed;
+                                }
+                            }
+                        }
+                    }
+                    if (!got) break;
+                }
+
                 tctx.done.store(true, .release);
                 if (wt) |t| t.join();
                 self.disconnectLocked(tctx.killed);
                 return if (tctx.fired.load(.acquire)) error.DownstreamTimeout else error.DownstreamClosed;
-            };
-            const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
-            if (trimmed.len > 0) {
-                const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch {
-                    if (!got) break;
-                    continue;
+            },
+            .streamable_http => |*ht| {
+                return ht.sendRequest(arena, expected_id, payload, self.spec.timeout_ms, is_initialize) catch |err| {
+                    if (err == error.SessionExpired) {
+                        self.state = if (self.spec.enabled) .down else .disabled;
+                    }
+                    return err;
                 };
-                if (parsed.value == .object) {
-                    if (parsed.value.object.get("id")) |idv| {
-                        const match = switch (idv) {
-                            .integer => |n| n >= 0 and @as(u64, @intCast(n)) == expected_id,
-                            else => false,
-                        };
-                        if (match) {
-                            tctx.done.store(true, .release);
-                            if (wt) |t| t.join();
-                            return parsed;
-                        }
+            },
+            .sse_unimplemented => return error.UnsupportedTransport,
+        }
+    }
+
+    fn sendInitializedNotificationLocked(self: *Client) void {
+        const payload = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+        switch (self.transport) {
+            .stdio => |*child_opt| {
+                if (child_opt.*) |*c| {
+                    if (c.stdin) |sin| {
+                        self.writeJsonLine(sin, payload) catch {};
                     }
                 }
-            }
-            if (!got) break;
+            },
+            .streamable_http => |*ht| {
+                ht.sendNotification(payload, self.spec.timeout_ms) catch {};
+            },
+            .sse_unimplemented => {},
         }
-
-        tctx.done.store(true, .release);
-        if (wt) |t| t.join();
-        self.disconnectLocked(tctx.killed);
-        return if (tctx.fired.load(.acquire)) error.DownstreamTimeout else error.DownstreamClosed;
     }
 
     fn ensureConnectedLocked(self: *Client) !void {
         if (!self.spec.enabled) return error.DownstreamDisabled;
-        if (self.child != null and self.state == .up) return;
+        const already_up = switch (self.transport) {
+            .stdio => |child_opt| child_opt != null and self.state == .up,
+            .streamable_http => self.state == .up,
+            .sse_unimplemented => false,
+        };
+        if (already_up) return;
         self.disconnectLocked(false);
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(arena, self.spec.command);
-        for (self.spec.args) |a| try argv.append(arena, a);
+        switch (self.spec.transport) {
+            .stdio => {
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.append(arena, self.spec.command);
+                for (self.spec.args) |a| try argv.append(arena, a);
 
-        var env_map = try self.parent_env.clone(arena);
-        for (self.spec.env) |e| {
-            try env_map.put(e.key, e.value);
+                var env_map = try self.parent_env.clone(arena);
+                for (self.spec.env) |e| {
+                    try env_map.put(e.key, e.value);
+                }
+
+                const child = try std.process.spawn(self.io, .{
+                    .argv = argv.items,
+                    .environ_map = &env_map,
+                    .stdin = .pipe,
+                    .stdout = .pipe,
+                    .stderr = .ignore,
+                });
+                self.transport = .{ .stdio = child };
+            },
+            .streamable_http => {
+                self.transport = .{ .streamable_http = try http_transport.StreamableHttpTransport.init(self.allocator, self.io, &self.spec) };
+            },
+            .sse => {
+                self.transport = .sse_unimplemented;
+                return error.UnsupportedTransport;
+            },
         }
-
-        const child = try std.process.spawn(self.io, .{
-            .argv = argv.items,
-            .environ_map = &env_map,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        });
-        self.child = child;
         self.next_id = 1;
 
         // 1. initialize
@@ -249,19 +311,15 @@ const Client = struct {
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"{s}\",\"version\":\"{s}\"}}}}}}",
             .{ init_id, version.app_name, version.version },
         ));
-        _ = try self.requestLocked(arena, init_id, init_buf.items);
+        _ = try self.requestLocked(arena, init_id, init_buf.items, true);
 
         // 2. notifications/initialized
-        if (self.child) |*c| {
-            if (c.stdin) |sin| {
-                self.writeJsonLine(sin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch {};
-            }
-        }
+        self.sendInitializedNotificationLocked();
 
         // 3. tools/list
         const list_id = self.nextReqId();
         const list_req = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/list\",\"params\":{{}}}}", .{list_id});
-        const list_resp = try self.requestLocked(arena, list_id, list_req);
+        const list_resp = try self.requestLocked(arena, list_id, list_req, false);
 
         self.clearTools();
         if (list_resp.value == .object) {
@@ -302,11 +360,17 @@ pub const Gateway = struct {
     pub fn init(allocator: std.mem.Allocator, io: Io, parent_env: *const std.process.Environ.Map, cfg: downstream_config.Config) !Gateway {
         const clients = try allocator.alloc(Client, cfg.servers.len);
         for (cfg.servers, 0..) |spec, i| {
+            const initial_transport: TransportState = switch (spec.transport) {
+                .stdio => .{ .stdio = null },
+                .streamable_http => .{ .streamable_http = try http_transport.StreamableHttpTransport.init(allocator, io, &spec) },
+                .sse => .sse_unimplemented,
+            };
             clients[i] = .{
                 .allocator = allocator,
                 .io = io,
                 .parent_env = parent_env,
                 .spec = spec,
+                .transport = initial_transport,
                 .state = if (spec.enabled) .down else .disabled,
             };
         }
@@ -376,27 +440,36 @@ pub const Gateway = struct {
             c.lock();
             defer c.unlock();
 
-            try c.ensureConnectedLocked();
+            var attempt: u8 = 0;
+            while (attempt < 2) : (attempt += 1) {
+                try c.ensureConnectedLocked();
 
-            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
+                var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
 
-            const req_id = c.nextReqId();
-            var req_buf: std.ArrayList(u8) = .empty;
-            const prefix = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":", .{req_id});
-            try req_buf.appendSlice(arena, prefix);
-            try config.appendJsonString(arena, &req_buf, raw_tool);
-            try req_buf.appendSlice(arena, ",\"arguments\":");
-            if (args_val) |av| {
-                try appendValueJson(arena, &req_buf, av);
-            } else {
-                try req_buf.appendSlice(arena, "{}");
+                const req_id = c.nextReqId();
+                var req_buf: std.ArrayList(u8) = .empty;
+                const prefix = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":", .{req_id});
+                try req_buf.appendSlice(arena, prefix);
+                try config.appendJsonString(arena, &req_buf, raw_tool);
+                try req_buf.appendSlice(arena, ",\"arguments\":");
+                if (args_val) |av| {
+                    try appendValueJson(arena, &req_buf, av);
+                } else {
+                    try req_buf.appendSlice(arena, "{}");
+                }
+                try req_buf.appendSlice(arena, "}}");
+
+                const parsed = c.requestLocked(arena, req_id, req_buf.items, false) catch |err| {
+                    if (err == error.SessionExpired and attempt == 0) {
+                        continue;
+                    }
+                    return err;
+                };
+                return extractCallResult(allocator, parsed.value);
             }
-            try req_buf.appendSlice(arena, "}}");
-
-            const parsed = try c.requestLocked(arena, req_id, req_buf.items);
-            return extractCallResult(allocator, parsed.value);
+            return error.SessionExpired;
         }
         return error.DownstreamServerNotFound;
     }
@@ -407,6 +480,7 @@ pub const Gateway = struct {
             c.lock();
             list[i] = .{
                 .name = try allocator.dupe(u8, c.spec.name),
+                .transport = c.spec.transport.label(),
                 .state = c.state.str(),
                 .tool_count = c.tools.items.len,
             };
