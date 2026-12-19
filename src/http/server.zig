@@ -256,7 +256,7 @@ fn handleMcpJsonRpc(
         return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}", .{id_buf.items});
     }
     if (std.mem.eql(u8, method, "tools/list")) {
-        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available());
+        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available(), svc.gateway);
         return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_buf.items, list_json });
     }
     if (std.mem.eql(u8, method, "tools/call")) {

@@ -180,7 +180,7 @@ fn handleLine(
     }
 
     if (std.mem.eql(u8, method, "tools/list")) {
-        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available());
+        const list_json = try registry.toolsListJson(allocator, rt.yolo, svc.code.available(), svc.gateway);
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
         try appendId(allocator, &out, id_val);
