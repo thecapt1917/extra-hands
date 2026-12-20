@@ -26,7 +26,7 @@ fn currentPid() u32 {
 pub fn write(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, host: []const u8, port: u16, url: []const u8) !void {
     const dir = try config.configDir(allocator, io, env);
     defer allocator.free(dir);
-    Io.Dir.createDirPath(Io.Dir.cwd(), io, dir) catch {};
+    _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, config.secretDirPermissions()) catch {};
     const p = try std.fs.path.join(allocator, &.{ dir, "http.json" });
     defer allocator.free(p);
 
@@ -40,7 +40,7 @@ pub fn write(allocator: std.mem.Allocator, io: Io, env: *const std.process.Envir
     try out.appendSlice(allocator, ",\"url\":");
     try config.appendJsonString(allocator, &out, url);
     try out.appendSlice(allocator, "}\n");
-    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = p, .data = out.items });
+    try config.writeSecretFile(allocator, io, p, out.items);
 }
 
 pub fn read(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !?Record {
@@ -74,8 +74,109 @@ pub fn clear(allocator: std.mem.Allocator, io: Io, env: *const std.process.Envir
     Io.Dir.deleteFile(Io.Dir.cwd(), io, p) catch {};
 }
 
+/// Reports whether `pid` is currently alive.
+pub fn isAlive(allocator: std.mem.Allocator, io: Io, pid: u32) bool {
+    if (pid == 0) return false;
+    if (builtin.os.tag == .windows) {
+        const filter = std.fmt.allocPrint(allocator, "PID eq {d}", .{pid}) catch return false;
+        defer allocator.free(filter);
+        const res = std.process.run(allocator, io, .{
+            .argv = &.{ "tasklist", "/FI", filter, "/NH" },
+        }) catch return false;
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        return containsAsciiToken(res.stdout, filter["PID eq ".len..]);
+    }
+    std.posix.kill(@intCast(pid), 0) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+fn containsAsciiToken(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (!std.mem.eql(u8, haystack[i .. i + needle.len], needle)) continue;
+        const left_ok = i == 0 or !std.ascii.isAlphanumeric(haystack[i - 1]);
+        const right = i + needle.len;
+        const right_ok = right == haystack.len or !std.ascii.isAlphanumeric(haystack[right]);
+        if (left_ok and right_ok) return true;
+    }
+    return false;
+}
+
+fn containsCI(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn commandLineOf(allocator: std.mem.Allocator, io: Io, pid: u32) ?[]u8 {
+    if (builtin.os.tag == .windows) {
+        const filter = std.fmt.allocPrint(allocator, "PID eq {d}", .{pid}) catch return null;
+        defer allocator.free(filter);
+        const res = std.process.run(allocator, io, .{
+            .argv = &.{ "tasklist", "/FI", filter, "/FO", "CSV", "/NH" },
+        }) catch return null;
+        defer allocator.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0) {
+            allocator.free(res.stdout);
+            return null;
+        }
+        return res.stdout;
+    }
+    const pid_str = std.fmt.allocPrint(allocator, "{d}", .{pid}) catch return null;
+    defer allocator.free(pid_str);
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "ps", "-p", pid_str, "-o", "command=" },
+    }) catch return null;
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) {
+        allocator.free(res.stdout);
+        return null;
+    }
+    return res.stdout;
+}
+
+/// Heuristic ownership check so `stop` never kills an unrelated recycled PID.
+pub fn isOurs(allocator: std.mem.Allocator, io: Io, pid: u32) bool {
+    if (!isAlive(allocator, io, pid)) return false;
+    const cmd = commandLineOf(allocator, io, pid) orelse return false;
+    defer allocator.free(cmd);
+    if (containsCI(cmd, "cloudflared")) return false;
+    const names = [_][]const u8{ "extra-hands", "extra_hands", "gemini-hands", "gemini_hands", "gemini-space", "gemini_space" };
+    var found = false;
+    for (names) |n| {
+        if (containsCI(cmd, n)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+    if (containsCI(cmd, " stdio") or containsCI(cmd, "/stdio")) return false;
+    return true;
+}
+
+/// Returns the recorded live instance, clearing a stale `http.json` record when
+/// the PID is no longer alive or no longer looks like an extra-hands server.
+pub fn findLive(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !?Record {
+    const rec = try read(allocator, io, env) orelse return null;
+    if (isOurs(allocator, io, rec.pid)) return rec;
+    clear(allocator, io, env);
+    return null;
+}
+
 pub fn stopRecorded(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !?Record {
     const rec = try read(allocator, io, env) orelse return null;
+    if (!isOurs(allocator, io, rec.pid)) {
+        clear(allocator, io, env);
+        return null;
+    }
     if (builtin.os.tag == .windows) {
         const pid_str = try std.fmt.allocPrint(allocator, "{d}", .{rec.pid});
         defer allocator.free(pid_str);

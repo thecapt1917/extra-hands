@@ -44,13 +44,13 @@ pub fn ensureOwnerToken(allocator: std.mem.Allocator, io: Io, env: *const std.pr
 
     const dir = try config.configDir(allocator, io, env);
     defer allocator.free(dir);
-    Io.Dir.createDirPath(Io.Dir.cwd(), io, dir) catch {};
+    _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, config.secretDirPermissions()) catch {};
     const path = try std.fs.path.join(allocator, &.{ dir, "auth.json" });
     defer allocator.free(path);
 
     const json = try std.fmt.allocPrint(allocator, "{{\"ownerToken\":\"{s}\"}}\n", .{tok});
     defer allocator.free(json);
-    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = path, .data = json });
+    try config.writeSecretFile(allocator, io, path, json);
     return .{ .token = tok, .created = true };
 }
 

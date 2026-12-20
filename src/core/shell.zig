@@ -142,6 +142,19 @@ pub const Task = struct {
     }
 };
 
+/// Computes the foreground wait duration for `run_command` from the
+/// `WaitMsBeforeAsync` hint (default 5000, clamped 500..10000) and the configured
+/// hold timeout, matching the reference Go implementation.
+pub fn effectiveHoldMs(wait_ms_opt: ?u32, is_daemon: bool, cfg_hold_ms: u32) u32 {
+    const raw_wait: u32 = wait_ms_opt orelse 5000;
+    const clamped: u32 = @max(500, @min(10_000, raw_wait));
+    var hold = clamped;
+    if (!is_daemon and raw_wait > 500 and cfg_hold_ms > hold) {
+        hold = cfg_hold_ms;
+    }
+    return hold;
+}
+
 pub const TaskManager = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -493,4 +506,18 @@ fn killProcessTree(allocator: std.mem.Allocator, io: Io, child: *std.process.Chi
         }
     }
     child.kill(io);
+}
+
+test "effectiveHoldMs honors WaitMsBeforeAsync and cfg hold" {
+    try std.testing.expectEqual(@as(u32, 45_000), effectiveHoldMs(null, false, 45_000));
+    try std.testing.expectEqual(@as(u32, 45_000), effectiveHoldMs(1000, false, 45_000));
+    try std.testing.expectEqual(@as(u32, 45_000), effectiveHoldMs(10_000, false, 45_000));
+    try std.testing.expectEqual(@as(u32, 500), effectiveHoldMs(100, false, 45_000));
+    try std.testing.expectEqual(@as(u32, 45_000), effectiveHoldMs(99_000, false, 45_000));
+    try std.testing.expectEqual(@as(u32, 2000), effectiveHoldMs(2000, true, 45_000));
+    try std.testing.expectEqual(@as(u32, 500), effectiveHoldMs(500, false, 45_000));
+    try std.testing.expectEqual(@as(u32, 5000), effectiveHoldMs(null, false, 2000));
+    try std.testing.expectEqual(@as(u32, 2000), effectiveHoldMs(1000, false, 2000));
+    try std.testing.expectEqual(@as(u32, 500), effectiveHoldMs(500, false, 2000));
+    try std.testing.expectEqual(@as(u32, 3000), effectiveHoldMs(3000, false, 2000));
 }

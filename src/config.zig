@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 pub const default_port: u16 = 7676;
@@ -285,6 +286,40 @@ pub fn toEnvAlloc(allocator: std.mem.Allocator, cfg: Config) ![]u8 {
     }
     try out.append(allocator, '\n');
     return out.toOwnedSlice(allocator);
+}
+
+/// 0600 on POSIX hosts; no-op default attributes on Windows.
+pub fn secretFilePermissions() Io.File.Permissions {
+    return switch (builtin.os.tag) {
+        .windows => .default_file,
+        else => Io.File.Permissions.fromMode(0o600),
+    };
+}
+
+/// 0700 on POSIX hosts; no-op default attributes on Windows.
+pub fn secretDirPermissions() Io.File.Permissions {
+    return switch (builtin.os.tag) {
+        .windows => .default_dir,
+        else => Io.File.Permissions.fromMode(0o700),
+    };
+}
+
+/// Creates parent directories (best-effort 0700 on POSIX) and writes `data` to
+/// `path` with mode 0600. Used for auth.json, oauth.json, http.json.
+pub fn writeSecretFile(allocator: std.mem.Allocator, io: Io, path: []const u8, data: []const u8) !void {
+    _ = allocator;
+    if (std.fs.path.dirname(path)) |dir| {
+        _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, secretDirPermissions()) catch {};
+    }
+    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{
+        .sub_path = path,
+        .data = data,
+        .flags = .{ .permissions = secretFilePermissions() },
+    });
+    switch (builtin.os.tag) {
+        .windows => {},
+        else => Io.Dir.setFilePermissions(Io.Dir.cwd(), io, path, secretFilePermissions(), .{}) catch {},
+    }
 }
 
 pub fn write(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cfg: Config) ![]const u8 {

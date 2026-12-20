@@ -263,6 +263,24 @@ pub const Runtime = struct {
         return removed;
     }
 
+    pub fn memKeysJson(self: *Runtime, allocator: std.mem.Allocator, scope: []const u8) ![]u8 {
+        self.lock();
+        defer self.unlock();
+        self.pruneExpiredMemory();
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.append(allocator, '[');
+        var first = true;
+        for (self.memories.items) |m| {
+            if (!std.mem.eql(u8, m.scope, scope)) continue;
+            if (!first) try out.append(allocator, ',');
+            first = false;
+            try config.appendJsonString(allocator, &out, m.key);
+        }
+        try out.append(allocator, ']');
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn memListJson(self: *Runtime, allocator: std.mem.Allocator, scope: []const u8) ![]u8 {
         self.lock();
         defer self.unlock();
@@ -407,4 +425,21 @@ test "runtime memSet limits and planSet validation" {
     const pj = try rt.planGetJson(a, "s1");
     defer a.free(pj);
     try std.testing.expect(std.mem.indexOf(u8, pj, "step 1") != null);
+}
+
+test "memKeysJson returns JSON array of keys" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var rt = try Runtime.init(a, io, &env, try config.defaults(a, &env), null, false, true);
+    defer {
+        a.free(rt.cfg.workspace);
+        rt.deinit();
+    }
+    _ = try rt.memSet("s1", "alpha", "1");
+    _ = try rt.memSet("s1", "beta", "2");
+    const keys = try rt.memKeysJson(a, "s1");
+    defer a.free(keys);
+    try std.testing.expectEqualStrings("[\"alpha\",\"beta\"]", keys);
 }

@@ -47,6 +47,7 @@ pub const ActiveExec = struct {
     scope: []const u8,
     child: ?std.process.Child = null,
     canceled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    timed_out: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(2),
     killed: bool = false,
@@ -118,10 +119,85 @@ const ExecJob = struct {
     }
 };
 
+const StderrCapture = struct {
+    io: Io,
+    file: Io.File,
+    allocator: std.mem.Allocator,
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    buf: std.ArrayList(u8) = .empty,
+
+    fn lock(self: *StderrCapture) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *StderrCapture) void {
+        self.locked.store(false, .release);
+    }
+
+    fn drain(self: *StderrCapture) void {
+        var rbuf: [4096]u8 = undefined;
+        var reader: Io.File.Reader = .init(self.file, self.io, &rbuf);
+        var chunk: [2048]u8 = undefined;
+        while (true) {
+            const n = reader.interface.readSliceShort(&chunk) catch break;
+            if (n == 0) break;
+            self.lock();
+            if (self.buf.items.len < max_stderr_bytes) {
+                const remain = max_stderr_bytes - self.buf.items.len;
+                const take = @min(n, remain);
+                self.buf.appendSlice(self.allocator, chunk[0..take]) catch {};
+            }
+            self.unlock();
+        }
+    }
+
+    fn snapshot(self: *StderrCapture, allocator: std.mem.Allocator) ![]u8 {
+        self.lock();
+        defer self.unlock();
+        return allocator.dupe(u8, self.buf.items);
+    }
+
+    fn deinit(self: *StderrCapture) void {
+        self.buf.deinit(self.allocator);
+    }
+};
+
+const WorkerWatchdog = struct {
+    io: Io,
+    mgr: *Manager,
+    active: *ActiveExec,
+    timeout_s: u32,
+    stop_flag: *std.atomic.Value(bool),
+
+    fn run(self: *WorkerWatchdog) void {
+        const total_ms: u64 = @as(u64, self.timeout_s) * 1000;
+        var elapsed_ms: u64 = 0;
+        while (elapsed_ms < total_ms) {
+            if (self.stop_flag.load(.acquire) or self.active.done.load(.acquire)) return;
+            const step: u64 = @min(50, total_ms - elapsed_ms);
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(@intCast(step)), .awake) catch return;
+            elapsed_ms += step;
+        }
+        if (self.stop_flag.load(.acquire) or self.active.done.load(.acquire) or self.active.canceled.load(.acquire)) return;
+        self.mgr.lock();
+        defer self.mgr.unlock();
+        if (self.active.child) |*c| {
+            if (!self.active.killed and !self.active.canceled.load(.acquire)) {
+                self.active.timed_out.store(true, .release);
+                c.kill(self.io);
+                self.active.killed = true;
+            }
+        }
+    }
+};
+
 pub const Manager = struct {
     allocator: std.mem.Allocator,
     io: Io,
     worker_path: ?[]const u8,
+    timeout_seconds: u32 = max_seconds,
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     seq: u64 = 0,
     active: std.ArrayList(*ActiveExec) = .empty,
@@ -321,7 +397,7 @@ pub const Manager = struct {
             .cwd = .{ .path = rt.workspace },
             .stdin = .pipe,
             .stdout = .pipe,
-            .stderr = .ignore,
+            .stderr = .pipe,
         });
         const sin = child.stdin orelse {
             child.kill(self.io);
@@ -331,6 +407,21 @@ pub const Manager = struct {
             child.kill(self.io);
             return error.WorkerPipeFailed;
         };
+        var stderr_capture: ?*StderrCapture = null;
+        var stderr_thread: ?std.Thread = null;
+        if (child.stderr) |serr| {
+            const sc = try allocator.create(StderrCapture);
+            sc.* = .{ .io = self.io, .file = serr, .allocator = allocator };
+            stderr_capture = sc;
+            stderr_thread = std.Thread.spawn(.{}, StderrCapture.drain, .{sc}) catch null;
+        }
+        defer {
+            if (stderr_thread) |t| t.join();
+            if (stderr_capture) |sc| {
+                sc.deinit();
+                allocator.destroy(sc);
+            }
+        }
 
         self.lock();
         if (job.active.canceled.load(.acquire)) {
@@ -345,6 +436,20 @@ pub const Manager = struct {
         }
         job.active.child = child;
         self.unlock();
+
+        var wd_stop = std.atomic.Value(bool).init(false);
+        var wd = WorkerWatchdog{
+            .io = self.io,
+            .mgr = self,
+            .active = job.active,
+            .timeout_s = self.timeout_seconds,
+            .stop_flag = &wd_stop,
+        };
+        const wd_thread = std.Thread.spawn(.{}, WorkerWatchdog.run, .{&wd}) catch null;
+        defer {
+            wd_stop.store(true, .release);
+            if (wd_thread) |t| t.join();
+        }
 
         var wbuf: [16 * 1024]u8 = undefined;
         var writer: Io.File.Writer = .init(sin, self.io, &wbuf);
@@ -487,10 +592,14 @@ pub const Manager = struct {
                     const deleted = rt.memDelete(session_id, key);
                     try resp.appendSlice(allocator, if (deleted) "\"value\":\"\",\"found\":true,\"error\":\"\"}\n" else "\"value\":\"\",\"found\":false,\"error\":\"\"}\n");
                 } else if (std.mem.eql(u8, op, "clear")) {
-                    _ = rt.memClear(session_id);
-                    try resp.appendSlice(allocator, "\"value\":\"\",\"found\":true,\"error\":\"\"}\n");
+                    const n = rt.memClear(session_id);
+                    const n_str = try std.fmt.allocPrint(allocator, "{d}", .{n});
+                    defer allocator.free(n_str);
+                    try resp.appendSlice(allocator, "\"value\":");
+                    try config.appendJsonString(allocator, &resp, n_str);
+                    try resp.appendSlice(allocator, ",\"found\":true,\"error\":\"\"}\n");
                 } else if (std.mem.eql(u8, op, "keys")) {
-                    const list_json = try rt.memListJson(allocator, session_id);
+                    const list_json = try rt.memKeysJson(allocator, session_id);
                     try resp.appendSlice(allocator, "\"value\":");
                     try config.appendJsonString(allocator, &resp, list_json);
                     try resp.appendSlice(allocator, ",\"found\":true,\"error\":\"\"}\n");
@@ -518,6 +627,25 @@ pub const Manager = struct {
                 break;
             }
             if (!got) break;
+        }
+
+        if (stderr_thread) |t| {
+            t.join();
+            stderr_thread = null;
+        }
+
+        if (job.active.timed_out.load(.acquire)) {
+            final_status = "error";
+            final_err = try std.fmt.allocPrint(allocator, "execution timed out after {d}s", .{self.timeout_seconds});
+        } else if (std.mem.eql(u8, final_status, "error") and final_err.len == 0) {
+            if (stderr_capture) |sc| {
+                const stderr_snap = try sc.snapshot(allocator);
+                const trimmed = std.mem.trim(u8, stderr_snap, " \t\r\n");
+                if (trimmed.len > 0) {
+                    const cut = files_mod.utf8Floor(trimmed, max_error_bytes);
+                    final_err = try allocator.dupe(u8, trimmed[0..cut]);
+                }
+            }
         }
 
         var truncated = false;

@@ -420,17 +420,18 @@ pub const Provider = struct {
     }
 
     /// Validates an Authorization: Bearer token against static bearer token and OAuth access tokens.
-    /// Returns the claim scope/owner string if valid, null otherwise.
-    pub fn validateBearer(self: *const Provider, token: []const u8) ?[]const u8 {
+    /// Returns an allocator-owned copy of the claim scope/owner string if valid, null otherwise.
+    /// The returned slice outlives the provider lock so concurrent token pruning cannot free it.
+    pub fn validateBearer(self: *const Provider, allocator: std.mem.Allocator, token: []const u8) !?[]u8 {
         if (self.static_bearer) |sb| {
-            if (auth.match(token, sb)) return "static-bearer";
+            if (auth.match(token, sb)) return try allocator.dupe(u8, "static-bearer");
         }
         self.lock();
         defer self.unlock();
         const now = self.nowSec();
         for (self.tokens.items) |t| {
             if (auth.match(token, t.access_token) and t.expires_at > now) {
-                return t.client_id;
+                return try allocator.dupe(u8, t.client_id);
             }
         }
         return null;
@@ -531,7 +532,7 @@ pub const Provider = struct {
             try out.appendSlice(self.allocator, exp);
         }
         try out.appendSlice(self.allocator, "]}\n");
-        try Io.Dir.writeFile(Io.Dir.cwd(), self.io, .{ .sub_path = self.state_path, .data = out.items });
+        try config.writeSecretFile(self.allocator, self.io, self.state_path, out.items);
     }
 
     fn loadState(self: *Provider) !void {

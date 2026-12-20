@@ -363,6 +363,19 @@ pub fn serve(
 
     const mcp_url = try std.fmt.allocPrint(base_allocator, "{s}/mcp", .{issuer});
     defer base_allocator.free(mcp_url);
+    const local_mcp_url = try std.fmt.allocPrint(base_allocator, "http://127.0.0.1:{d}/mcp", .{port});
+    defer base_allocator.free(local_mcp_url);
+    const public_mcp_url: ?[]u8 = if (rt.cfg.public_base_url) |base|
+        try std.fmt.allocPrint(base_allocator, "{s}/mcp", .{std.mem.trimEnd(u8, base, "/")})
+    else
+        null;
+    defer if (public_mcp_url) |u| base_allocator.free(u);
+
+    var http_svc = svc;
+    http_svc.mode = "http";
+    http_svc.connect = rt.cfg.connect.str();
+    http_svc.local_mcp = local_mcp_url;
+    http_svc.public_mcp = public_mcp_url;
 
     var sessions = web_mod.SessionStore.init(std.heap.smp_allocator, io);
     defer sessions.deinit();
@@ -390,7 +403,7 @@ pub fn serve(
             .stream = stream,
             .io = io,
             .rt = rt,
-            .svc = svc,
+            .svc = http_svc,
             .oauth = oauth,
             .sessions = &sessions,
             .require_oauth = require_oauth,
@@ -589,7 +602,7 @@ fn handleRequest(
             const auth_hdr = req.header("authorization") orelse "";
             const is_bearer = std.ascii.startsWithIgnoreCase(auth_hdr, "Bearer ");
             const token = if (is_bearer) std.mem.trim(u8, auth_hdr[7..], " \t") else "";
-            if (oauth.validateBearer(token)) |owner| {
+            if (try oauth.validateBearer(allocator, token)) |owner| {
                 scope = if (mcp_sid) |s|
                     (if (s.len > 0) try std.fmt.allocPrint(allocator, "{s}:{s}", .{ owner, s }) else owner)
                 else

@@ -21,6 +21,10 @@ pub const Services = struct {
     tasks: *shell_mod.TaskManager,
     code: *codemode_mod.Manager,
     gateway: ?*gateway_mod.Gateway = null,
+    mode: []const u8 = "stdio",
+    connect: ?[]const u8 = null,
+    local_mcp: ?[]const u8 = null,
+    public_mcp: ?[]const u8 = null,
 };
 
 pub const ToolResult = struct {
@@ -167,7 +171,21 @@ fn dispatch(
         try config.appendJsonString(allocator, &out, version.app_name);
         try out.appendSlice(allocator, ",\"version\":");
         try config.appendJsonString(allocator, &out, version.version);
-        try out.appendSlice(allocator, ",\"mode\":\"stdio\",\"workspace\":");
+        try out.appendSlice(allocator, ",\"mode\":");
+        try config.appendJsonString(allocator, &out, svc.mode);
+        if (svc.connect) |c| {
+            try out.appendSlice(allocator, ",\"connect\":");
+            try config.appendJsonString(allocator, &out, c);
+        }
+        if (svc.local_mcp) |u| {
+            try out.appendSlice(allocator, ",\"localMcp\":");
+            try config.appendJsonString(allocator, &out, u);
+        }
+        if (svc.public_mcp) |u| {
+            try out.appendSlice(allocator, ",\"publicMcp\":");
+            try config.appendJsonString(allocator, &out, u);
+        }
+        try out.appendSlice(allocator, ",\"workspace\":");
         try config.appendJsonString(allocator, &out, rt.workspace);
         try out.appendSlice(allocator, ",\"sandbox\":");
         try config.appendJsonString(allocator, &out, rt.sandbox_mode.str());
@@ -246,7 +264,14 @@ fn dispatch(
         const cmd = getString(obj, "CommandLine") orelse return error.MissingCommandLine;
         const sandbox_active = rt.sandbox_mode != .none;
         const temp_dir = config.getEnvAny(rt.env, &.{ "TEMP", "TMP", "TMPDIR" });
-        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, getBool(obj, "IsDaemon"), rt.cfg.hold_ms, getBool(obj, "Confirm"), rt.yolo, sandbox_active, temp_dir) };
+        var wait_ms_opt: ?u32 = null;
+        if (obj.get("WaitMsBeforeAsync")) |wv| {
+            if (wv != .integer or wv.integer < 0) return error.InvalidWaitMsBeforeAsync;
+            wait_ms_opt = if (wv.integer > 10_000) 10_000 else @intCast(wv.integer);
+        }
+        const is_daemon = getBool(obj, "IsDaemon");
+        const hold_ms = shell_mod.effectiveHoldMs(wait_ms_opt, is_daemon, rt.cfg.hold_ms);
+        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, getBool(obj, "Confirm"), rt.yolo, sandbox_active, temp_dir) };
     }
     if (std.mem.eql(u8, tool_name, "manage_task")) {
         const action = getString(obj, "Action") orelse return error.MissingAction;

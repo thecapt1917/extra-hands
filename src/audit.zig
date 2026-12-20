@@ -118,7 +118,10 @@ pub const AuditLog = struct {
         try line.appendSlice(self.allocator, ",\"isError\":");
         try line.appendSlice(self.allocator, if (entry.is_error) "true}\n" else "false}\n");
 
-        const file = Io.Dir.createFile(Io.Dir.cwd(), self.io, path, .{ .truncate = false }) catch return;
+        const file = Io.Dir.createFile(Io.Dir.cwd(), self.io, path, .{
+            .truncate = false,
+            .permissions = config.secretFilePermissions(),
+        }) catch return;
         defer file.close(self.io);
         try file.writePositionalAll(self.io, line.items, offset);
     }

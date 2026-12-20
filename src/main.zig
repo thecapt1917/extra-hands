@@ -156,7 +156,7 @@ fn runDoctor(allocator: std.mem.Allocator, io: Io, env: *const std.process.Envir
     const cfg = try config.load(allocator, io, env);
     const cfg_path = try config.configPath(allocator, io, env);
     const mcp_url = try cfg.mcpUrl(allocator);
-    const live = try instance.read(allocator, io, env);
+    const live = try instance.findLive(allocator, io, env);
     const code = codemode_mod.Manager.init(allocator, io, env);
 
     const status_line = if (live) |rec|
@@ -362,6 +362,12 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
             std.debug.print("Unknown serve flag: {s}\n", .{a});
             std.process.exit(2);
         }
+    }
+
+    if (try instance.findLive(allocator, io, env)) |rec| {
+        const msg = try std.fmt.allocPrint(allocator, "extra-hands already running (pid={d}, url={s})\n", .{ rec.pid, rec.url });
+        try writeStdout(io, msg);
+        return;
     }
 
     const serve_alloc = std.heap.smp_allocator;
