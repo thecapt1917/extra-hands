@@ -6,6 +6,8 @@ const web = @import("web.zig");
 
 const pending_ttl_seconds: i64 = 300;
 const code_ttl_seconds: i64 = 300;
+/// Refresh tokens (and therefore ChatGPT connector sessions) stay valid for 30 days.
+const refresh_ttl_seconds: i64 = 30 * 24 * 60 * 60;
 
 fn hasCrlf(s: []const u8) bool {
     return std.mem.indexOfAny(u8, s, "\r\n") != null;
@@ -55,6 +57,7 @@ pub const Token = struct {
     refresh_token: []const u8,
     client_id: []const u8,
     expires_at: i64,
+    refresh_expires_at: i64,
 };
 
 pub const Provider = struct {
@@ -111,7 +114,7 @@ pub const Provider = struct {
         }
         i = 0;
         while (i < self.tokens.items.len) {
-            if (self.tokens.items[i].expires_at <= now) {
+            if (self.tokens.items[i].refresh_expires_at <= now) {
                 const old = self.tokens.orderedRemove(i);
                 self.allocator.free(old.access_token);
                 self.allocator.free(old.refresh_token);
@@ -408,6 +411,7 @@ pub const Provider = struct {
             .refresh_token = refresh,
             .client_id = try self.allocator.dupe(u8, client_id),
             .expires_at = now + expires_in,
+            .refresh_expires_at = now + refresh_ttl_seconds,
         });
         self.saveState() catch |err| {
             std.debug.print("oauth: warning: failed to save state to {s}: {s}\n", .{ self.state_path, @errorName(err) });
@@ -527,7 +531,7 @@ pub const Provider = struct {
             try config.appendJsonString(self.allocator, &out, t.refresh_token);
             try out.appendSlice(self.allocator, ",\"client_id\":");
             try config.appendJsonString(self.allocator, &out, t.client_id);
-            const exp = try std.fmt.allocPrint(self.allocator, ",\"expires_at\":{d}}}", .{t.expires_at});
+            const exp = try std.fmt.allocPrint(self.allocator, ",\"expires_at\":{d},\"refresh_expires_at\":{d}}}", .{ t.expires_at, t.refresh_expires_at });
             defer self.allocator.free(exp);
             try out.appendSlice(self.allocator, exp);
         }
@@ -577,11 +581,13 @@ pub const Provider = struct {
                     const rt = if (o.get("refresh_token")) |v| (if (v == .string) v.string else "") else "";
                     const cid = if (o.get("client_id")) |v| (if (v == .string) v.string else "") else "";
                     const exp = if (o.get("expires_at")) |v| (if (v == .integer) v.integer else 0) else 0;
+                    const rexp = if (o.get("refresh_expires_at")) |v| (if (v == .integer) v.integer else 0) else exp;
                     try self.tokens.append(self.allocator, .{
                         .access_token = try self.allocator.dupe(u8, at),
                         .refresh_token = try self.allocator.dupe(u8, rt),
                         .client_id = try self.allocator.dupe(u8, cid),
                         .expires_at = exp,
+                        .refresh_expires_at = rexp,
                     });
                 }
             }
