@@ -7,6 +7,7 @@ const search_mod = @import("../core/search.zig");
 const outline_mod = @import("../core/outline.zig");
 const skills_mod = @import("../core/skills.zig");
 const shell_mod = @import("../core/shell.zig");
+const guard_mod = @import("../core/guard.zig");
 const codemode_mod = @import("../core/codemode.zig");
 const gateway_mod = @import("../mcp/gateway.zig");
 
@@ -270,8 +271,26 @@ fn dispatch(
             wait_ms_opt = if (wv.integer > 10_000) 10_000 else @intCast(wv.integer);
         }
         const is_daemon = getBool(obj, "IsDaemon");
+        const confirm = getBool(obj, "Confirm");
         const hold_ms = shell_mod.effectiveHoldMs(wait_ms_opt, is_daemon, rt.cfg.hold_ms);
-        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, getBool(obj, "Confirm"), rt.yolo, sandbox_active, temp_dir) };
+        if (!rt.yolo and !sandbox_active and rt.webApprovalRequired()) {
+            if (guard_mod.destructiveReason(cmd)) |reason| {
+                if (!(confirm and rt.consumeApproval(session_id, cmd))) {
+                    const approval = try rt.requestApproval(session_id, cmd, reason);
+                    const where = blk: {
+                        const u = rt.webApprovalUrl();
+                        break :blk if (u.len > 0) u else "/web/";
+                    };
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "Refused a destructive command ({s}). The owner must approve request {s} on the audit page ({s}), then retry the same command with Confirm set to true. Command: {s}",
+                        .{ reason, approval.id, where, cmd },
+                    );
+                    return .{ .text = msg, .is_error = true };
+                }
+            }
+        }
+        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, confirm, rt.yolo, sandbox_active, temp_dir) };
     }
     if (std.mem.eql(u8, tool_name, "manage_task")) {
         const action = getString(obj, "Action") orelse return error.MissingAction;

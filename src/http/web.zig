@@ -7,21 +7,142 @@ const files_mod = @import("../core/files.zig");
 const gateway_mod = @import("../mcp/gateway.zig");
 const auth = @import("../auth.zig");
 
-const max_sessions: usize = 32;
+const max_sessions: usize = 64;
+const session_ttl_seconds: i64 = 12 * 60 * 60;
+const max_failures: usize = 10;
+const failure_window_seconds: i64 = 60;
+const max_tracked_keys: usize = 256;
+
+pub const SessionInfo = struct {
+    id: []const u8,
+    csrf: []const u8,
+};
+
+const Session = struct {
+    id: []const u8,
+    csrf: []const u8,
+    expires_at: i64,
+};
+
+const Failure = struct {
+    key: []const u8,
+    at: i64,
+};
+
+pub const LoginThrottle = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    failures: std.ArrayList(Failure) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, io: Io) LoginThrottle {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    pub fn deinit(self: *LoginThrottle) void {
+        for (self.failures.items) |f| self.allocator.free(f.key);
+        self.failures.deinit(self.allocator);
+    }
+
+    fn lock(self: *LoginThrottle) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *LoginThrottle) void {
+        self.locked.store(false, .release);
+    }
+
+    fn nowSec(self: *LoginThrottle) i64 {
+        return @intCast(@divFloor(Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_s));
+    }
+
+    fn pruneLocked(self: *LoginThrottle, key: ?[]const u8) void {
+        const cutoff = self.nowSec() - failure_window_seconds;
+        var i: usize = 0;
+        while (i < self.failures.items.len) {
+            if (self.failures.items[i].at <= cutoff) {
+                const old = self.failures.orderedRemove(i);
+                self.allocator.free(old.key);
+            } else {
+                i += 1;
+            }
+        }
+        _ = key;
+    }
+
+    fn countLocked(self: *LoginThrottle, key: []const u8) usize {
+        var n: usize = 0;
+        for (self.failures.items) |f| {
+            if (std.mem.eql(u8, f.key, key)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn throttled(self: *LoginThrottle, key: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        self.pruneLocked(key);
+        return self.countLocked(key) >= max_failures;
+    }
+
+    pub fn fail(self: *LoginThrottle, key: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        self.pruneLocked(key);
+        // Track bounded number of distinct keys.
+        var distinct: usize = 0;
+        for (self.failures.items) |f| {
+            if (std.mem.eql(u8, f.key, key)) {
+                distinct = 0;
+                break;
+            }
+            distinct += 1;
+        }
+        if (distinct >= max_tracked_keys) {
+            if (self.failures.items.len > 0) {
+                const old = self.failures.orderedRemove(0);
+                self.allocator.free(old.key);
+            }
+        }
+        const key_copy = self.allocator.dupe(u8, key) catch return;
+        self.failures.append(self.allocator, .{ .key = key_copy, .at = self.nowSec() }) catch {
+            self.allocator.free(key_copy);
+        };
+    }
+
+    pub fn clear(self: *LoginThrottle, key: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        var i: usize = 0;
+        while (i < self.failures.items.len) {
+            if (std.mem.eql(u8, self.failures.items[i].key, key)) {
+                const old = self.failures.orderedRemove(i);
+                self.allocator.free(old.key);
+            } else {
+                i += 1;
+            }
+        }
+    }
+};
 
 pub const SessionStore = struct {
     allocator: std.mem.Allocator,
     io: Io,
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    ids: std.ArrayList([]const u8) = .empty,
+    sessions: std.ArrayList(Session) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, io: Io) SessionStore {
         return .{ .allocator = allocator, .io = io };
     }
 
     pub fn deinit(self: *SessionStore) void {
-        for (self.ids.items) |sid| self.allocator.free(sid);
-        self.ids.deinit(self.allocator);
+        for (self.sessions.items) |s| {
+            self.allocator.free(s.id);
+            self.allocator.free(s.csrf);
+        }
+        self.sessions.deinit(self.allocator);
     }
 
     fn lock(self: *SessionStore) void {
@@ -34,26 +155,79 @@ pub const SessionStore = struct {
         self.locked.store(false, .release);
     }
 
-    pub fn create(self: *SessionStore) ![]const u8 {
-        var bytes: [24]u8 = undefined;
+    fn nowSec(self: *SessionStore) i64 {
+        return @intCast(@divFloor(Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_s));
+    }
+
+    fn pruneLocked(self: *SessionStore) void {
+        const now = self.nowSec();
+        var i: usize = 0;
+        while (i < self.sessions.items.len) {
+            if (self.sessions.items[i].expires_at <= now) {
+                const old = self.sessions.orderedRemove(i);
+                self.allocator.free(old.id);
+                self.allocator.free(old.csrf);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn randHex(self: *SessionStore, comptime n: usize) ![]const u8 {
+        var bytes: [n]u8 = undefined;
         self.io.random(&bytes);
         const hex = std.fmt.bytesToHex(bytes, .lower);
-        const sid = try self.allocator.dupe(u8, &hex);
+        return self.allocator.dupe(u8, &hex);
+    }
+
+    pub fn create(self: *SessionStore, allocator: std.mem.Allocator) !SessionInfo {
+        const sid = try self.randHex(24);
+        errdefer self.allocator.free(sid);
+        const csrf = try self.randHex(24);
+        errdefer self.allocator.free(csrf);
         self.lock();
         defer self.unlock();
-        if (self.ids.items.len >= max_sessions) {
-            self.allocator.free(self.ids.orderedRemove(0));
+        self.pruneLocked();
+        while (self.sessions.items.len >= max_sessions) {
+            const old = self.sessions.orderedRemove(0);
+            self.allocator.free(old.id);
+            self.allocator.free(old.csrf);
         }
-        try self.ids.append(self.allocator, sid);
-        return sid;
+        try self.sessions.append(self.allocator, .{
+            .id = sid,
+            .csrf = csrf,
+            .expires_at = self.nowSec() + session_ttl_seconds,
+        });
+        return .{
+            .id = try allocator.dupe(u8, sid),
+            .csrf = try allocator.dupe(u8, csrf),
+        };
+    }
+
+    /// Returns a copy (owned by `allocator`) of the session record for a valid, unexpired cookie.
+    pub fn getSession(self: *SessionStore, allocator: std.mem.Allocator, cookie_header: ?[]const u8) !?SessionInfo {
+        const sid = extractSessionCookie(cookie_header) orelse return null;
+        self.lock();
+        defer self.unlock();
+        self.pruneLocked();
+        for (self.sessions.items) |s| {
+            if (auth.match(sid, s.id)) {
+                return .{
+                    .id = try allocator.dupe(u8, s.id),
+                    .csrf = try allocator.dupe(u8, s.csrf),
+                };
+            }
+        }
+        return null;
     }
 
     pub fn isValidHeader(self: *SessionStore, cookie_header: ?[]const u8) bool {
         const sid = extractSessionCookie(cookie_header) orelse return false;
         self.lock();
         defer self.unlock();
-        for (self.ids.items) |existing| {
-            if (auth.match(sid, existing)) return true;
+        self.pruneLocked();
+        for (self.sessions.items) |s| {
+            if (auth.match(sid, s.id)) return true;
         }
         return false;
     }
@@ -62,9 +236,11 @@ pub const SessionStore = struct {
         const sid = extractSessionCookie(cookie_header) orelse return;
         self.lock();
         defer self.unlock();
-        for (self.ids.items, 0..) |existing, i| {
-            if (auth.match(sid, existing)) {
-                self.allocator.free(self.ids.orderedRemove(i));
+        for (self.sessions.items, 0..) |s, i| {
+            if (auth.match(sid, s.id)) {
+                const old = self.sessions.orderedRemove(i);
+                self.allocator.free(old.id);
+                self.allocator.free(old.csrf);
                 return;
             }
         }
@@ -303,7 +479,21 @@ fn appendTruncated(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []c
     }
 }
 
-pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tasks: *shell_mod.TaskManager, gateway: ?*gateway_mod.Gateway) ![]u8 {
+pub const TokenRow = struct {
+    client_id: []const u8,
+    client_name: []const u8,
+    access_expires_at: i64,
+    refresh_expires_at: i64,
+};
+
+pub fn dashboardHtml(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    tasks: *shell_mod.TaskManager,
+    gateway: ?*gateway_mod.Gateway,
+    csrf: []const u8,
+    token_rows: []const TokenRow,
+) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -364,7 +554,7 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
         "<span class=\"ws-chip\" title=\"Active workspace\"><span class=\"ws-path\" id=\"ws-path\">",
     );
     try appendHtmlEscaped(allocator, &out, rt.workspace);
-    const top_badges = try std.fmt.allocPrint(
+    const sandbox_pills = try std.fmt.allocPrint(
         allocator,
         "</span><button class=\"copy-btn\" id=\"copy-ws\" type=\"button\">Copy</button></span>" ++
         "<span class=\"pill-tag hide-sm\">Sandbox: {s}</span>" ++
@@ -372,12 +562,16 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
         "</div><div class=\"top-right\">" ++
         "<button class=\"toggle-btn\" id=\"refresh-toggle\" type=\"button\" title=\"Toggle 10s auto-refresh\"><span class=\"dot\"></span>Auto 10s</button>" ++
         "<button class=\"btn btn-secondary btn-sm\" id=\"refresh-now\" type=\"button\" title=\"Refresh now\">Refresh</button>" ++
-        "<form method=\"POST\" action=\"/web/logout\" style=\"margin:0\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Sign out</button></form>" ++
-        "</div></div></header>",
+        "<form method=\"POST\" action=\"/web/logout\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"",
         .{ rt.sandbox_mode.str(), rt.yolo },
     );
-    defer allocator.free(top_badges);
-    try out.appendSlice(allocator, top_badges);
+    defer allocator.free(sandbox_pills);
+    try out.appendSlice(allocator, sandbox_pills);
+    try appendHtmlEscaped(allocator, &out, csrf);
+    try out.appendSlice(allocator,
+        "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Sign out</button></form>" ++
+        "</div></div></header>",
+    );
 
     // Compact 4-cell hairline status ribbon
     const ribbon = try std.fmt.allocPrint(
@@ -393,7 +587,44 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
     defer allocator.free(ribbon);
     try out.appendSlice(allocator, ribbon);
 
-    // LEFT MAIN PANE: Tool Calls live stream
+    // LEFT MAIN PANE: Pending approvals (remote / non-yolo only) + Tool Calls live stream
+    {
+        const approvals = try rt.pendingApprovals(allocator);
+        if (approvals.len > 0) {
+            const ah = try std.fmt.allocPrint(
+                allocator,
+                "<section class=\"pane-main\" id=\"approvals\"><div class=\"pane-head\"><h1 class=\"pane-title\">Pending Approvals <span class=\"pane-count\"><strong>{d}</strong></span></h1>" ++
+                    "<span class=\"pane-count\">Destructive commands waiting for the owner</span></div>",
+                .{approvals.len},
+            );
+            defer allocator.free(ah);
+            try out.appendSlice(allocator, ah);
+            for (approvals) |item| {
+                try out.appendSlice(allocator, "<div class=\"task-row\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
+                try appendHtmlEscaped(allocator, &out, item.id);
+                try out.appendSlice(allocator, "</span><span class=\"pill-tag\">");
+                try appendHtmlEscaped(allocator, &out, item.created);
+                try out.appendSlice(allocator, "</span></span></div><div class=\"task-sess\">");
+                try appendHtmlEscaped(allocator, &out, item.session);
+                try out.appendSlice(allocator, " — ");
+                try appendHtmlEscaped(allocator, &out, item.reason);
+                try out.appendSlice(allocator, "</div><div class=\"task-cmd\"><pre>");
+                try appendHtmlEscaped(allocator, &out, item.command);
+                try out.appendSlice(allocator, "</pre></div>");
+                try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/approve\" style=\"margin:6px 0;display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                try appendHtmlEscaped(allocator, &out, csrf);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"approval_id\" value=\"");
+                try appendHtmlEscaped(allocator, &out, item.id);
+                try out.appendSlice(allocator, "\"><button class=\"btn btn-primary btn-sm\" type=\"submit\">Approve once</button></form> ");
+                try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/deny\" style=\"margin:0;display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                try appendHtmlEscaped(allocator, &out, csrf);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"approval_id\" value=\"");
+                try appendHtmlEscaped(allocator, &out, item.id);
+                try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Deny</button></form></div>");
+            }
+            try out.appendSlice(allocator, "</section>");
+        }
+    }
     {
         rt.audit.lock();
         defer rt.audit.unlock();
@@ -479,7 +710,9 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
                 try appendHtmlEscaped(allocator, &out, t.status);
                 try out.appendSlice(allocator, "</span></span>");
                 if (is_run) {
-                    try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/tasks/kill\" style=\"margin:0\"><input type=\"hidden\" name=\"id\" value=\"");
+                    try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/tasks/kill\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                    try appendHtmlEscaped(allocator, &out, csrf);
+                    try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"id\" value=\"");
                     try appendHtmlEscaped(allocator, &out, t.id);
                     try out.appendSlice(allocator, "\"><button class=\"btn btn-primary btn-sm\" style=\"height:22px;padding:0 8px;font-size:11px\" type=\"submit\">Kill</button></form>");
                 }
@@ -609,6 +842,47 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
         try out.appendSlice(allocator, "</div></section>");
     }
 
+    // 5. OAuth Clients & Tokens
+    {
+        const oth = try std.fmt.allocPrint(
+            allocator,
+            "<section class=\"rail-sec\" id=\"oauth-tokens\"><div class=\"rail-head\">" ++
+            "<h2 class=\"pane-title\">OAuth Tokens</h2>" ++
+            "<span class=\"pane-count\"><strong>{d}</strong></span></div><div class=\"rail-body\">",
+            .{token_rows.len},
+        );
+        defer allocator.free(oth);
+        try out.appendSlice(allocator, oth);
+        if (token_rows.len == 0) {
+            try out.appendSlice(allocator, "<p class=\"empty-sm\">No active OAuth tokens.</p>");
+        } else {
+            try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Client</th><th>Access</th><th>Refresh</th><th></th></tr></thead><tbody>");
+            for (token_rows) |row| {
+                try out.appendSlice(allocator, "<tr><td>");
+                if (row.client_name.len > 0) {
+                    try appendHtmlEscaped(allocator, &out, row.client_name);
+                } else {
+                    try appendHtmlEscaped(allocator, &out, row.client_id);
+                }
+                try out.appendSlice(allocator, "</td><td>");
+                const access_iso = audit_mod.formatIsoUtc(allocator, row.access_expires_at) catch try allocator.dupe(u8, "");
+                defer allocator.free(access_iso);
+                try appendHtmlEscaped(allocator, &out, access_iso);
+                try out.appendSlice(allocator, "</td><td>");
+                const refresh_iso = audit_mod.formatIsoUtc(allocator, row.refresh_expires_at) catch try allocator.dupe(u8, "");
+                defer allocator.free(refresh_iso);
+                try appendHtmlEscaped(allocator, &out, refresh_iso);
+                try out.appendSlice(allocator, "</td><td><form method=\"POST\" action=\"/web/tokens/revoke\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                try appendHtmlEscaped(allocator, &out, csrf);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"client_id\" value=\"");
+                try appendHtmlEscaped(allocator, &out, row.client_id);
+                try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" style=\"height:22px;padding:0 8px;font-size:11px\" type=\"submit\">Revoke</button></form></td></tr>");
+            }
+            try out.appendSlice(allocator, "</tbody></table>");
+        }
+        try out.appendSlice(allocator, "</div></section>");
+    }
+
     try out.appendSlice(allocator,
         "</aside></main></div>" ++
         "<footer class=\"footer\"><div class=\"footer-inner\">" ++
@@ -631,6 +905,16 @@ pub fn dashboardHtml(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime, tas
     );
     return out.toOwnedSlice(allocator);
 }
+
+pub const security_headers = [_]struct { name: []const u8, value: []const u8 }{
+    .{ .name = "X-Frame-Options", .value = "DENY" },
+    .{ .name = "X-Content-Type-Options", .value = "nosniff" },
+    .{ .name = "Referrer-Policy", .value = "no-referrer" },
+    .{ .name = "Cache-Control", .value = "no-store" },
+    .{ .name = "Content-Security-Policy", .value = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" },
+};
+
+pub const security_headers_len = 5;
 
 pub const icon_svg =
     \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#141413"/><path d="M22 44V26a3 3 0 0 1 6 0v8m0-12a3 3 0 0 1 6 0v12m0-9a3 3 0 0 1 6 0v12m0-6a3 3 0 0 1 6 0v13c0 8-6 14-14 14h-2c-8 0-14-6-14-14v-6a3 3 0 0 1 6 0" fill="none" stroke="#faf9f5" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="48" cy="14" r="4" fill="#faf9f5"/></svg>

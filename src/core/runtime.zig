@@ -13,6 +13,19 @@ pub const mem_expiry_seconds: i64 = 2 * 60 * 60;
 pub const max_plan_steps: usize = 25;
 pub const max_plan_findings: usize = 25;
 
+pub const approval_ttl_seconds: i64 = 300;
+pub const max_approvals: usize = 128;
+
+pub const Approval = struct {
+    id: []const u8,
+    session: []const u8,
+    command: []const u8,
+    reason: []const u8,
+    created: []const u8,
+    expires_at: i64,
+    approved: bool = false,
+};
+
 pub const Claim = struct {
     path: []const u8,
     owner: []const u8,
@@ -53,6 +66,9 @@ pub const Runtime = struct {
     claims: std.ArrayList(Claim) = .empty,
     memories: std.ArrayList(MemEntry) = .empty,
     plans: std.ArrayList(Plan) = .empty,
+    require_web_approval: bool = false,
+    approval_url: []const u8 = "",
+    approvals: std.ArrayList(Approval) = .empty,
 
     pub fn lock(self: *Runtime) void {
         while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
@@ -103,6 +119,9 @@ pub const Runtime = struct {
         self.memories.deinit(self.allocator);
         for (self.plans.items) |p| self.freePlan(p);
         self.plans.deinit(self.allocator);
+        for (self.approvals.items) |a| self.freeApproval(a);
+        self.approvals.deinit(self.allocator);
+        if (self.approval_url.len > 0) self.allocator.free(self.approval_url);
         self.allocator.free(self.workspace);
         self.allocator.free(self.home);
     }
@@ -403,6 +422,176 @@ pub const Runtime = struct {
         }
         return false;
     }
+
+    // ---- Destructive command approvals ----
+
+    pub fn setWebApproval(self: *Runtime, required: bool, approval_url: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        self.require_web_approval = required;
+        if (self.approval_url.len > 0) {
+            self.allocator.free(self.approval_url);
+            self.approval_url = "";
+        }
+        if (approval_url.len > 0) {
+            self.approval_url = self.allocator.dupe(u8, approval_url) catch "";
+        }
+    }
+
+    pub fn webApprovalRequired(self: *Runtime) bool {
+        self.lock();
+        defer self.unlock();
+        return self.require_web_approval;
+    }
+
+    pub fn webApprovalUrl(self: *Runtime) []const u8 {
+        self.lock();
+        defer self.unlock();
+        return self.approval_url;
+    }
+
+    fn freeApproval(self: *Runtime, a: Approval) void {
+        self.allocator.free(a.id);
+        self.allocator.free(a.session);
+        self.allocator.free(a.command);
+        self.allocator.free(a.reason);
+        self.allocator.free(a.created);
+    }
+
+    fn pruneApprovalsLocked(self: *Runtime) void {
+        const now = self.nowSec();
+        var i: usize = 0;
+        while (i < self.approvals.items.len) {
+            if (self.approvals.items[i].expires_at <= now) {
+                const old = self.approvals.orderedRemove(i);
+                self.freeApproval(old);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn randomApprovalId(self: *Runtime) ![]const u8 {
+        var bytes: [9]u8 = undefined;
+        self.io.random(&bytes);
+        const hex = std.fmt.bytesToHex(bytes, .lower);
+        return self.allocator.dupe(u8, &hex);
+    }
+
+    fn formatLocalTime(self: *Runtime, allocator: std.mem.Allocator, unix_sec: i64) ![]const u8 {
+        _ = self;
+        const secs: u64 = if (unix_sec < 0) 0 else @intCast(unix_sec);
+        const es = std.time.epoch.EpochSeconds{ .secs = secs };
+        const ds = es.getDaySeconds();
+        return std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{
+            ds.getHoursIntoDay(),
+            ds.getMinutesIntoHour(),
+            ds.getSecondsIntoMinute(),
+        });
+    }
+
+    pub fn requestApproval(self: *Runtime, session: []const u8, command: []const u8, reason: []const u8) !Approval {
+        self.lock();
+        defer self.unlock();
+        self.pruneApprovalsLocked();
+        for (self.approvals.items) |item| {
+            if (!item.approved and std.mem.eql(u8, item.session, session) and std.mem.eql(u8, item.command, command)) {
+                return .{
+                    .id = try self.allocator.dupe(u8, item.id),
+                    .session = try self.allocator.dupe(u8, item.session),
+                    .command = try self.allocator.dupe(u8, item.command),
+                    .reason = try self.allocator.dupe(u8, item.reason),
+                    .created = try self.allocator.dupe(u8, item.created),
+                    .expires_at = item.expires_at,
+                    .approved = item.approved,
+                };
+            }
+        }
+        const now = self.nowSec();
+        const created = try self.formatLocalTime(self.allocator, now);
+        const item = Approval{
+            .id = try self.randomApprovalId(),
+            .session = try self.allocator.dupe(u8, session),
+            .command = try self.allocator.dupe(u8, command),
+            .reason = try self.allocator.dupe(u8, reason),
+            .created = created,
+            .expires_at = now + approval_ttl_seconds,
+        };
+        while (self.approvals.items.len >= max_approvals) {
+            var oldest_idx: usize = 0;
+            var oldest_exp = self.approvals.items[0].expires_at;
+            for (self.approvals.items, 0..) |existing, idx| {
+                if (existing.expires_at < oldest_exp) {
+                    oldest_exp = existing.expires_at;
+                    oldest_idx = idx;
+                }
+            }
+            const old = self.approvals.orderedRemove(oldest_idx);
+            self.freeApproval(old);
+        }
+        try self.approvals.append(self.allocator, item);
+        return .{
+            .id = try self.allocator.dupe(u8, item.id),
+            .session = try self.allocator.dupe(u8, item.session),
+            .command = try self.allocator.dupe(u8, item.command),
+            .reason = try self.allocator.dupe(u8, item.reason),
+            .created = try self.allocator.dupe(u8, item.created),
+            .expires_at = item.expires_at,
+            .approved = item.approved,
+        };
+    }
+
+    pub fn consumeApproval(self: *Runtime, session: []const u8, command: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        self.pruneApprovalsLocked();
+        for (self.approvals.items, 0..) |item, idx| {
+            if (item.approved and std.mem.eql(u8, item.session, session) and std.mem.eql(u8, item.command, command)) {
+                const old = self.approvals.orderedRemove(idx);
+                self.freeApproval(old);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn pendingApprovals(self: *Runtime, allocator: std.mem.Allocator) ![]Approval {
+        self.lock();
+        defer self.unlock();
+        self.pruneApprovalsLocked();
+        var out: std.ArrayList(Approval) = .empty;
+        for (self.approvals.items) |item| {
+            if (item.approved) continue;
+            try out.append(allocator, .{
+                .id = try allocator.dupe(u8, item.id),
+                .session = try allocator.dupe(u8, item.session),
+                .command = try allocator.dupe(u8, item.command),
+                .reason = try allocator.dupe(u8, item.reason),
+                .created = try allocator.dupe(u8, item.created),
+                .expires_at = item.expires_at,
+                .approved = item.approved,
+            });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn decideApproval(self: *Runtime, id: []const u8, approve: bool) bool {
+        self.lock();
+        defer self.unlock();
+        self.pruneApprovalsLocked();
+        for (self.approvals.items, 0..) |item, idx| {
+            if (!std.mem.eql(u8, item.id, id)) continue;
+            if (approve) {
+                self.approvals.items[idx].approved = true;
+                self.approvals.items[idx].expires_at = self.nowSec() + approval_ttl_seconds;
+            } else {
+                const old = self.approvals.orderedRemove(idx);
+                self.freeApproval(old);
+            }
+            return true;
+        }
+        return false;
+    }
 };
 
 test "runtime memSet limits and planSet validation" {
@@ -442,4 +631,78 @@ test "memKeysJson returns JSON array of keys" {
     const keys = try rt.memKeysJson(a, "s1");
     defer a.free(keys);
     try std.testing.expectEqualStrings("[\"alpha\",\"beta\"]", keys);
+}
+
+test "approval store dedupes, approves, consumes once and caps" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var rt = try Runtime.init(a, io, &env, try config.defaults(a, &env), null, false, true);
+    defer {
+        a.free(rt.cfg.workspace);
+        rt.deinit();
+    }
+
+    const first = try rt.requestApproval("s1", "rm -rf /tmp/x", "destructive recursive delete");
+    defer {
+        a.free(first.id);
+        a.free(first.session);
+        a.free(first.command);
+        a.free(first.reason);
+        a.free(first.created);
+    }
+    const second = try rt.requestApproval("s1", "rm -rf /tmp/x", "destructive recursive delete");
+    defer {
+        a.free(second.id);
+        a.free(second.session);
+        a.free(second.command);
+        a.free(second.reason);
+        a.free(second.created);
+    }
+    try std.testing.expectEqualStrings(first.id, second.id);
+
+    try std.testing.expect(!rt.consumeApproval("s1", "rm -rf /tmp/x"));
+    try std.testing.expect(rt.decideApproval(first.id, true));
+    try std.testing.expect(rt.consumeApproval("s1", "rm -rf /tmp/x"));
+    try std.testing.expect(!rt.consumeApproval("s1", "rm -rf /tmp/x"));
+
+    const denied = try rt.requestApproval("s1", "git reset --hard", "destructive git operation");
+    try std.testing.expect(rt.decideApproval(denied.id, false));
+    a.free(denied.id);
+    a.free(denied.session);
+    a.free(denied.command);
+    a.free(denied.reason);
+    a.free(denied.created);
+    try std.testing.expect(!rt.consumeApproval("s1", "git reset --hard"));
+
+    // Cap: at most max_approvals pending entries retained.
+    var ids = std.ArrayList([]const u8).empty;
+    defer {
+        for (ids.items) |id| a.free(id);
+        ids.deinit(a);
+    }
+    var i: usize = 0;
+    while (i < max_approvals + 20) : (i += 1) {
+        const cmd = try std.fmt.allocPrint(a, "del file-{d}.tmp", .{i});
+        defer a.free(cmd);
+        const ap = try rt.requestApproval("s2", cmd, "Windows file delete command");
+        try ids.append(a, ap.id);
+        a.free(ap.session);
+        a.free(ap.command);
+        a.free(ap.reason);
+        a.free(ap.created);
+    }
+    const pending = try rt.pendingApprovals(a);
+    defer {
+        for (pending) |ap| {
+            a.free(ap.id);
+            a.free(ap.session);
+            a.free(ap.command);
+            a.free(ap.reason);
+            a.free(ap.created);
+        }
+        a.free(pending);
+    }
+    try std.testing.expect(pending.len <= max_approvals);
 }

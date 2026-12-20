@@ -13,6 +13,37 @@ const web_mod = @import("web.zig");
 
 const max_req_bytes: usize = 8 * 1024 * 1024;
 const max_port_retries: u16 = 30;
+const max_web_form_bytes: usize = 64 * 1024;
+
+const web_security_headers: [web_mod.security_headers_len]Header = blk: {
+    var hdrs: [web_mod.security_headers_len]Header = undefined;
+    for (web_mod.security_headers, 0..) |h, i| {
+        hdrs[i] = .{ .name = h.name, .value = h.value };
+    }
+    break :blk hdrs;
+};
+
+fn webClientKey(req: Request) []const u8 {
+    if (req.header("cf-connecting-ip")) |cf| {
+        const t = std.mem.trim(u8, cf, " \t");
+        if (t.len > 0) return t;
+    }
+    if (req.header("x-forwarded-for")) |fwd| {
+        const t = std.mem.trim(u8, fwd, " \t");
+        if (t.len > 0) {
+            if (std.mem.lastIndexOfScalar(u8, t, ',')) |i| return std.mem.trim(u8, t[i + 1 ..], " \t");
+            return t;
+        }
+    }
+    return "local";
+}
+
+fn webCsrfOk(allocator: std.mem.Allocator, sessions: *web_mod.SessionStore, req: Request) !bool {
+    if (req.body.len > max_web_form_bytes) return false;
+    const sess = (try sessions.getSession(allocator, req.header("cookie"))) orelse return false;
+    const csrf = (try formGet(allocator, req.body, "csrf")) orelse return false;
+    return auth.match(csrf, sess.csrf);
+}
 
 pub const Header = struct {
     name: []const u8,
@@ -304,6 +335,7 @@ const ConnCtx = struct {
     svc: registry.Services,
     oauth: *oauth_mod.Provider,
     sessions: *web_mod.SessionStore,
+    throttle: *web_mod.LoginThrottle,
     require_oauth: bool,
     issuer: []const u8,
 };
@@ -322,7 +354,7 @@ fn handleConn(ctx: *ConnCtx) void {
     var swriter = ctx.stream.writer(ctx.io, &wbuf);
 
     const req = (readRequest(a, &sreader.interface) catch return) orelse return;
-    handleRequest(a, ctx.rt, ctx.svc, ctx.oauth, ctx.sessions, ctx.require_oauth, ctx.issuer, req, &swriter.interface) catch {};
+    handleRequest(a, ctx.rt, ctx.svc, ctx.oauth, ctx.sessions, ctx.throttle, ctx.require_oauth, ctx.issuer, req, &swriter.interface) catch {};
 }
 
 pub fn serve(
@@ -377,8 +409,16 @@ pub fn serve(
     http_svc.local_mcp = local_mcp_url;
     http_svc.public_mcp = public_mcp_url;
 
+    if (rt.cfg.connect != .local and !rt.yolo) {
+        const approval_url = try std.fmt.allocPrint(base_allocator, "{s}/web/", .{issuer});
+        defer base_allocator.free(approval_url);
+        rt.setWebApproval(true, approval_url);
+    }
+
     var sessions = web_mod.SessionStore.init(std.heap.smp_allocator, io);
     defer sessions.deinit();
+    var throttle = web_mod.LoginThrottle.init(std.heap.smp_allocator, io);
+    defer throttle.deinit();
 
     try instance.write(base_allocator, io, rt.env, listen_host, port, mcp_url);
     defer instance.clear(base_allocator, io, rt.env);
@@ -406,6 +446,7 @@ pub fn serve(
             .svc = http_svc,
             .oauth = oauth,
             .sessions = &sessions,
+            .throttle = &throttle,
             .require_oauth = require_oauth,
             .issuer = issuer,
         };
@@ -424,6 +465,7 @@ fn handleRequest(
     svc: registry.Services,
     oauth: *oauth_mod.Provider,
     sessions: *web_mod.SessionStore,
+    throttle: *web_mod.LoginThrottle,
     require_oauth: bool,
     issuer: []const u8,
     req: Request,
@@ -541,14 +583,49 @@ fn handleRequest(
         return;
     }
 
+    // OAuth 2.1 Token revocation (RFC 7009)
+    if (std.mem.eql(u8, req.path, "/revoke") and std.mem.eql(u8, req.method, "POST")) {
+        if (req.body.len > max_web_form_bytes) {
+            try sendResponse(writer, 413, "Payload Too Large", "application/json", &.{}, "{\"error\":\"request_too_large\"}", true);
+            return;
+        }
+        const token = (try formGet(allocator, req.body, "token")) orelse "";
+        var cid = (try formGet(allocator, req.body, "client_id")) orelse "";
+        var sec = (try formGet(allocator, req.body, "client_secret")) orelse "";
+        if (req.header("authorization")) |ah| {
+            if (try parseBasicClientCreds(allocator, ah)) |bc| {
+                cid = bc.id;
+                sec = bc.secret;
+            }
+        }
+        if (cid.len > 0) {
+            if (oauth.findClient(cid)) |client| {
+                if (client.client_secret.len > 0 and !auth.match(sec, client.client_secret)) {
+                    try sendResponse(writer, 401, "Unauthorized", "application/json", &.{}, "{\"error\":\"invalid_client\"}", true);
+                    return;
+                }
+            }
+        }
+        _ = oauth.revokeToken(token);
+        try sendResponse(writer, 200, "OK", "application/json", &.{.{ .name = "Cache-Control", .value = "no-store" }}, "{}", true);
+        return;
+    }
+
     // /web/ Audit Console
     if (std.mem.eql(u8, req.path, "/web") or std.mem.eql(u8, req.path, "/web/")) {
-        const sec_hdrs = [_]Header{
-            .{ .name = "X-Frame-Options", .value = "DENY" },
-            .{ .name = "Referrer-Policy", .value = "no-referrer" },
-        };
-        if (sessions.isValidHeader(req.header("cookie"))) {
-            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks, svc.gateway);
+        const sec_hdrs = web_security_headers;
+        if (try sessions.getSession(allocator, req.header("cookie"))) |sess| {
+            const token_snaps = try oauth.snapshotTokens(allocator);
+            var rows: std.ArrayList(web_mod.TokenRow) = .empty;
+            for (token_snaps) |snap| {
+                try rows.append(allocator, .{
+                    .client_id = snap.client_id,
+                    .client_name = snap.client_name,
+                    .access_expires_at = snap.access_expires_at,
+                    .refresh_expires_at = snap.refresh_expires_at,
+                });
+            }
+            const html = try web_mod.dashboardHtml(allocator, rt, svc.tasks, svc.gateway, sess.csrf, rows.items);
             try sendResponse(writer, 200, "OK", "text/html; charset=utf-8", &sec_hdrs, html, false);
         } else {
             const html = try web_mod.loginPageHtml(allocator, "");
@@ -557,14 +634,29 @@ fn handleRequest(
         return;
     }
     if (std.mem.eql(u8, req.path, "/web/login") and std.mem.eql(u8, req.method, "POST")) {
-        const pw = (try formGet(allocator, req.body, "password")) orelse "";
-        if (!auth.match(pw, oauth.owner_token)) {
-            const html = try web_mod.loginPageHtml(allocator, "Invalid owner password.");
-            try sendResponse(writer, 403, "Forbidden", "text/html; charset=utf-8", &.{}, html, false);
+        if (req.body.len > max_web_form_bytes) {
+            try sendResponse(writer, 413, "Payload Too Large", "text/html; charset=utf-8", &web_security_headers, "Payload too large", false);
             return;
         }
-        const sid = try sessions.create();
-        const cookie = try std.fmt.allocPrint(allocator, "eh_session={s}; Path=/web; HttpOnly; SameSite=Strict", .{sid});
+        const client_key = webClientKey(req);
+        if (throttle.throttled(client_key)) {
+            const html = try web_mod.loginPageHtml(allocator, "Too many failed login attempts. Try again in a minute.");
+            try sendResponse(writer, 429, "Too Many Requests", "text/html; charset=utf-8", &web_security_headers, html, false);
+            return;
+        }
+        const pw = (try formGet(allocator, req.body, "password")) orelse "";
+        if (!auth.match(pw, oauth.owner_token)) {
+            throttle.fail(client_key);
+            const html = try web_mod.loginPageHtml(allocator, "Invalid owner password.");
+            try sendResponse(writer, 403, "Forbidden", "text/html; charset=utf-8", &web_security_headers, html, false);
+            return;
+        }
+        throttle.clear(client_key);
+        const sess = try sessions.create(allocator);
+        const cookie = try std.fmt.allocPrint(allocator, "eh_session={s}; Path=/web; HttpOnly; SameSite=Strict; Max-Age=43200{s}", .{
+            sess.id,
+            if (std.ascii.startsWithIgnoreCase(issuer, "https://")) "; Secure" else "",
+        });
         try sendResponse(writer, 302, "Found", "text/plain", &.{
             .{ .name = "Set-Cookie", .value = cookie },
             .{ .name = "Location", .value = "/web/" },
@@ -572,6 +664,10 @@ fn handleRequest(
         return;
     }
     if (std.mem.eql(u8, req.path, "/web/logout") and std.mem.eql(u8, req.method, "POST")) {
+        if (!try webCsrfOk(allocator, sessions, req)) {
+            try sendResponse(writer, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);
+            return;
+        }
         sessions.deleteHeader(req.header("cookie"));
         try sendResponse(writer, 302, "Found", "text/plain", &.{
             .{ .name = "Set-Cookie", .value = "eh_session=; Path=/web; Max-Age=0; HttpOnly; SameSite=Strict" },
@@ -580,12 +676,33 @@ fn handleRequest(
         return;
     }
     if (std.mem.eql(u8, req.path, "/web/tasks/kill") and std.mem.eql(u8, req.method, "POST")) {
-        if (!sessions.isValidHeader(req.header("cookie"))) {
-            try sendResponse(writer, 403, "Forbidden", "text/plain", &.{}, "Unauthorized", false);
+        if (!try webCsrfOk(allocator, sessions, req)) {
+            try sendResponse(writer, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);
             return;
         }
         const id = (try formGet(allocator, req.body, "id")) orelse "";
         _ = svc.tasks.manageTask(allocator, null, "kill", id, null) catch {};
+        try sendResponse(writer, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
+        return;
+    }
+    if ((std.mem.eql(u8, req.path, "/web/approve") or std.mem.eql(u8, req.path, "/web/deny")) and std.mem.eql(u8, req.method, "POST")) {
+        if (!try webCsrfOk(allocator, sessions, req)) {
+            try sendResponse(writer, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);
+            return;
+        }
+        const approve = std.mem.eql(u8, req.path, "/web/approve");
+        const id = (try formGet(allocator, req.body, "approval_id")) orelse "";
+        _ = rt.decideApproval(id, approve);
+        try sendResponse(writer, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/web/tokens/revoke") and std.mem.eql(u8, req.method, "POST")) {
+        if (!try webCsrfOk(allocator, sessions, req)) {
+            try sendResponse(writer, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);
+            return;
+        }
+        const client_id = (try formGet(allocator, req.body, "client_id")) orelse "";
+        _ = oauth.revokeClientTokens(client_id);
         try sendResponse(writer, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
         return;
     }

@@ -441,6 +441,91 @@ pub const Provider = struct {
         return null;
     }
 
+    /// Revokes a token by access_token or refresh_token (RFC 7009 style). Returns true if removed.
+    pub fn revokeToken(self: *Provider, token: []const u8) bool {
+        if (token.len == 0) return false;
+        self.lock();
+        defer self.unlock();
+        var removed = false;
+        var i: usize = 0;
+        while (i < self.tokens.items.len) {
+            const t = self.tokens.items[i];
+            if (auth.match(token, t.access_token) or auth.match(token, t.refresh_token)) {
+                const old = self.tokens.orderedRemove(i);
+                self.allocator.free(old.access_token);
+                self.allocator.free(old.refresh_token);
+                self.allocator.free(old.client_id);
+                removed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if (removed) {
+            self.saveState() catch |err| {
+                std.debug.print("oauth: warning: failed to save state to {s}: {s}\n", .{ self.state_path, @errorName(err) });
+            };
+        }
+        return removed;
+    }
+
+    /// Revokes every token issued to `client_id`. Returns the number removed.
+    pub fn revokeClientTokens(self: *Provider, client_id: []const u8) usize {
+        if (client_id.len == 0) return 0;
+        self.lock();
+        defer self.unlock();
+        var removed: usize = 0;
+        var i: usize = 0;
+        while (i < self.tokens.items.len) {
+            if (std.mem.eql(u8, self.tokens.items[i].client_id, client_id)) {
+                const old = self.tokens.orderedRemove(i);
+                self.allocator.free(old.access_token);
+                self.allocator.free(old.refresh_token);
+                self.allocator.free(old.client_id);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if (removed > 0) {
+            self.saveState() catch |err| {
+                std.debug.print("oauth: warning: failed to save state to {s}: {s}\n", .{ self.state_path, @errorName(err) });
+            };
+        }
+        return removed;
+    }
+
+    pub const TokenSnapshot = struct {
+        client_id: []const u8,
+        client_name: []const u8,
+        access_expires_at: i64,
+        refresh_expires_at: i64,
+    };
+
+    /// Returns a snapshot of active tokens for the `/web/` dashboard (never exposes token values).
+    pub fn snapshotTokens(self: *const Provider, allocator: std.mem.Allocator) ![]TokenSnapshot {
+        self.lock();
+        defer self.unlock();
+        const now = self.nowSec();
+        var out: std.ArrayList(TokenSnapshot) = .empty;
+        for (self.tokens.items) |t| {
+            if (t.refresh_expires_at <= now) continue;
+            var cname: []const u8 = "";
+            for (self.clients.items) |c| {
+                if (std.mem.eql(u8, c.client_id, t.client_id)) {
+                    cname = c.client_name;
+                    break;
+                }
+            }
+            try out.append(allocator, .{
+                .client_id = try allocator.dupe(u8, t.client_id),
+                .client_name = try allocator.dupe(u8, cname),
+                .access_expires_at = t.expires_at,
+                .refresh_expires_at = t.refresh_expires_at,
+            });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn metadataJson(self: *const Provider, allocator: std.mem.Allocator, issuer: []const u8) ![]u8 {
         _ = self;
         const base = std.mem.trimEnd(u8, issuer, "/");
