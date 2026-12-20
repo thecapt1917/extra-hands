@@ -121,6 +121,17 @@ fn readLine(reader: *Io.Reader, allocator: std.mem.Allocator, out: *std.ArrayLis
     return error.LineTooLong;
 }
 
+pub const supported_versions = [_][]const u8{ "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" };
+pub const max_batch_items: usize = 64;
+
+pub fn negotiateProtocolVersion(requested: ?[]const u8) []const u8 {
+    const req = requested orelse return "2025-11-25";
+    for (supported_versions) |v| {
+        if (std.mem.eql(u8, v, req)) return v;
+    }
+    return "2025-11-25";
+}
+
 fn handleLine(
     allocator: std.mem.Allocator,
     io: Io,
@@ -133,41 +144,92 @@ fn handleLine(
         try writeError(allocator, io, stdout, null, -32700, "Parse error");
         return;
     };
+    if (parsed.value == .array) {
+        const items = parsed.value.array.items;
+        if (items.len == 0 or items.len > max_batch_items) {
+            try writeError(allocator, io, stdout, null, -32600, "Invalid Request");
+            return;
+        }
+        var results: std.ArrayList([]const u8) = .empty;
+        for (items) |item| {
+            if (item != .object) {
+                try results.append(allocator, try allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}"));
+                continue;
+            }
+            if (try handleObject(allocator, io, rt, svc, stdout, item.object, false)) |b| {
+                try results.append(allocator, b);
+            }
+        }
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(allocator, '[');
+        for (results.items, 0..) |r, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, r);
+        }
+        try out.append(allocator, ']');
+        try writeRawLine(io, stdout, out.items);
+        return;
+    }
     if (parsed.value != .object) {
         try writeError(allocator, io, stdout, null, -32600, "Invalid Request");
         return;
     }
-    const obj = parsed.value.object;
+    if (try handleObject(allocator, io, rt, svc, stdout, parsed.value.object, false)) |b| {
+        try writeRawLine(io, stdout, b);
+    }
+}
+
+/// Handles one JSON-RPC request object. Returns the response JSON text (without newline) or null for notifications.
+fn handleObject(
+    allocator: std.mem.Allocator,
+    io: Io,
+    rt: *runtime_mod.Runtime,
+    svc: registry.Services,
+    stdout: *Io.File.Writer,
+    obj: std.json.ObjectMap,
+    emit: bool,
+) !?[]const u8 {
     const id_val = obj.get("id");
     const method_val = obj.get("method") orelse {
-        if (id_val != null) try writeError(allocator, io, stdout, id_val, -32600, "Missing method");
-        return;
+        if (emit and id_val != null) try writeError(allocator, io, stdout, id_val, -32600, "Missing method");
+        return null;
     };
     if (method_val != .string) {
-        try writeError(allocator, io, stdout, id_val, -32600, "Invalid method");
-        return;
+        if (emit) try writeError(allocator, io, stdout, id_val, -32600, "Invalid method");
+        return null;
     }
     const method = method_val.string;
 
     // Notifications have no id and expect no reply.
     if (std.mem.startsWith(u8, method, "notifications/") and id_val == null) {
-        return;
+        return null;
     }
 
     if (std.mem.eql(u8, method, "initialize")) {
         const instr = try registry.instructions(allocator, rt);
+        var req_ver: ?[]const u8 = null;
+        if (obj.get("params")) |pv| {
+            if (pv == .object) {
+                if (pv.object.get("protocolVersion")) |vv| {
+                    if (vv == .string) req_ver = vv.string;
+                }
+            }
+        }
+        const proto = negotiateProtocolVersion(req_ver);
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
         try appendId(allocator, &out, id_val);
-        try out.appendSlice(allocator, ",\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":");
+        try out.appendSlice(allocator, ",\"result\":{\"protocolVersion\":");
+        try config.appendJsonString(allocator, &out, proto);
+        try out.appendSlice(allocator, ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":");
         try config.appendJsonString(allocator, &out, version.app_name);
         try out.appendSlice(allocator, ",\"title\":\"Extra Hands\",\"version\":");
         try config.appendJsonString(allocator, &out, version.version);
         try out.appendSlice(allocator, "},\"instructions\":");
         try config.appendJsonString(allocator, &out, instr);
         try out.appendSlice(allocator, "}}");
-        try writeRawLine(io, stdout, out.items);
-        return;
+        if (emit) try writeRawLine(io, stdout, out.items);
+        return try out.toOwnedSlice(allocator);
     }
 
     if (std.mem.eql(u8, method, "ping")) {
@@ -175,8 +237,8 @@ fn handleLine(
         try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
         try appendId(allocator, &out, id_val);
         try out.appendSlice(allocator, ",\"result\":{}}");
-        try writeRawLine(io, stdout, out.items);
-        return;
+        if (emit) try writeRawLine(io, stdout, out.items);
+        return try out.toOwnedSlice(allocator);
     }
 
     if (std.mem.eql(u8, method, "tools/list")) {
@@ -187,26 +249,26 @@ fn handleLine(
         try out.appendSlice(allocator, ",\"result\":");
         try out.appendSlice(allocator, list_json);
         try out.appendSlice(allocator, "}");
-        try writeRawLine(io, stdout, out.items);
-        return;
+        if (emit) try writeRawLine(io, stdout, out.items);
+        return try out.toOwnedSlice(allocator);
     }
 
     if (std.mem.eql(u8, method, "tools/call")) {
         const params = obj.get("params") orelse {
-            try writeError(allocator, io, stdout, id_val, -32602, "Missing params");
-            return;
+            if (emit) try writeError(allocator, io, stdout, id_val, -32602, "Missing params");
+            return null;
         };
         if (params != .object) {
-            try writeError(allocator, io, stdout, id_val, -32602, "Invalid params");
-            return;
+            if (emit) try writeError(allocator, io, stdout, id_val, -32602, "Invalid params");
+            return null;
         }
         const name_v = params.object.get("name") orelse {
-            try writeError(allocator, io, stdout, id_val, -32602, "Missing tool name");
-            return;
+            if (emit) try writeError(allocator, io, stdout, id_val, -32602, "Missing tool name");
+            return null;
         };
         if (name_v != .string) {
-            try writeError(allocator, io, stdout, id_val, -32602, "Invalid tool name");
-            return;
+            if (emit) try writeError(allocator, io, stdout, id_val, -32602, "Invalid tool name");
+            return null;
         }
         const args_val = params.object.get("arguments");
         const args_str = try stringifyArgsCompact(allocator, args_val);
@@ -233,11 +295,25 @@ fn handleLine(
         }
         try out.appendSlice(allocator, "],\"isError\":");
         try out.appendSlice(allocator, if (res.is_error) "true}}" else "false}}");
-        try writeRawLine(io, stdout, out.items);
-        return;
+        if (emit) try writeRawLine(io, stdout, out.items);
+        return try out.toOwnedSlice(allocator);
     }
 
     if (id_val != null) {
-        try writeError(allocator, io, stdout, id_val, -32601, "Method not found");
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
+        try appendId(allocator, &out, id_val);
+        try out.appendSlice(allocator, ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+        if (emit) try writeRawLine(io, stdout, out.items);
+        return try out.toOwnedSlice(allocator);
     }
+    return null;
+}
+
+
+test "negotiateProtocolVersion falls back to latest or echoes supported" {
+    try std.testing.expectEqualStrings("2024-11-05", negotiateProtocolVersion("2024-11-05"));
+    try std.testing.expectEqualStrings("2025-11-25", negotiateProtocolVersion("2025-11-25"));
+    try std.testing.expectEqualStrings("2025-11-25", negotiateProtocolVersion("1999-01-01"));
+    try std.testing.expectEqualStrings("2025-11-25", negotiateProtocolVersion(null));
 }

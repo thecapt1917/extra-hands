@@ -4,6 +4,9 @@ const config = @import("../config.zig");
 const version = @import("../version.zig");
 const downstream_config = @import("downstream_config.zig");
 const http_transport = @import("http_transport.zig");
+const sse_transport = @import("sse_transport.zig");
+const winjob = @import("../core/winjob.zig");
+const builtin = @import("builtin");
 
 const max_line_bytes: usize = 4 * 1024 * 1024;
 
@@ -97,10 +100,15 @@ const TimeoutCtx = struct {
     }
 };
 
+const StdioChild = struct {
+    child: std.process.Child,
+    job: winjob.Job = null,
+};
+
 const TransportState = union(enum) {
-    stdio: ?std.process.Child,
+    stdio: ?StdioChild,
     streamable_http: http_transport.StreamableHttpTransport,
-    sse_unimplemented,
+    sse: sse_transport.SseTransport,
 };
 
 const Client = struct {
@@ -113,6 +121,7 @@ const Client = struct {
     next_id: u64 = 1,
     tools: std.ArrayList(ToolMeta) = .empty,
     state: ClientState = .down,
+    tools_stale: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn lock(self: *Client) void {
         while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
@@ -133,14 +142,18 @@ const Client = struct {
         switch (self.transport) {
             .stdio => |*child_opt| {
                 if (child_opt.*) |*c| {
-                    if (!already_killed) c.kill(self.io);
+                    winjob.terminate(c.job);
+                    if (!already_killed) c.child.kill(self.io);
+                    winjob.close(c.job);
                     child_opt.* = null;
                 }
             },
             .streamable_http => |*ht| {
                 ht.close();
             },
-            .sse_unimplemented => {},
+            .sse => |*st| {
+                st.close();
+            },
         }
         self.state = if (self.spec.enabled) .down else .disabled;
     }
@@ -172,12 +185,12 @@ const Client = struct {
         switch (self.transport) {
             .stdio => |*child_opt| {
                 const c = &(child_opt.* orelse return error.DownstreamClosed);
-                const sin = c.stdin orelse return error.DownstreamClosed;
-                const sout = c.stdout orelse return error.DownstreamClosed;
+                const sin = c.child.stdin orelse return error.DownstreamClosed;
+                const sout = c.child.stdout orelse return error.DownstreamClosed;
 
                 var tctx = TimeoutCtx{
                     .io = self.io,
-                    .child = c,
+                    .child = &c.child,
                     .timeout_ms = self.spec.timeout_ms,
                 };
                 const wt = std.Thread.spawn(.{}, TimeoutCtx.run, .{&tctx}) catch null;
@@ -209,6 +222,11 @@ const Client = struct {
                             continue;
                         };
                         if (parsed.value == .object) {
+                            if (parsed.value.object.get("method")) |mv| {
+                                if (mv == .string and std.mem.eql(u8, mv.string, "notifications/tools/list_changed")) {
+                                    self.tools_stale.store(true, .release);
+                                }
+                            }
                             if (parsed.value.object.get("id")) |idv| {
                                 const match = switch (idv) {
                                     .integer => |n| n >= 0 and @as(u64, @intCast(n)) == expected_id,
@@ -231,14 +249,23 @@ const Client = struct {
                 return if (tctx.fired.load(.acquire)) error.DownstreamTimeout else error.DownstreamClosed;
             },
             .streamable_http => |*ht| {
-                return ht.sendRequest(arena, expected_id, payload, self.spec.timeout_ms, is_initialize) catch |err| {
+                const r = ht.sendRequest(arena, expected_id, payload, self.spec.timeout_ms, is_initialize) catch |err| {
+                    if (err == error.SessionExpired) {
+                        self.state = if (self.spec.enabled) .down else .disabled;
+                    }
+                    return err;
+                };
+                if (ht.takeListChanged()) self.tools_stale.store(true, .release);
+                return r;
+            },
+            .sse => |*st| {
+                return st.sendRequest(arena, expected_id, payload, self.spec.timeout_ms, is_initialize) catch |err| {
                     if (err == error.SessionExpired) {
                         self.state = if (self.spec.enabled) .down else .disabled;
                     }
                     return err;
                 };
             },
-            .sse_unimplemented => return error.UnsupportedTransport,
         }
     }
 
@@ -247,7 +274,7 @@ const Client = struct {
         switch (self.transport) {
             .stdio => |*child_opt| {
                 if (child_opt.*) |*c| {
-                    if (c.stdin) |sin| {
+                    if (c.child.stdin) |sin| {
                         self.writeJsonLine(sin, payload) catch {};
                     }
                 }
@@ -255,7 +282,9 @@ const Client = struct {
             .streamable_http => |*ht| {
                 ht.sendNotification(payload, self.spec.timeout_ms) catch {};
             },
-            .sse_unimplemented => {},
+            .sse => |*st| {
+                st.sendNotification(payload, self.spec.timeout_ms) catch {};
+            },
         }
     }
 
@@ -264,7 +293,7 @@ const Client = struct {
         const already_up = switch (self.transport) {
             .stdio => |child_opt| child_opt != null and self.state == .up,
             .streamable_http => self.state == .up,
-            .sse_unimplemented => false,
+            .sse => self.state == .up,
         };
         if (already_up) return;
         self.disconnectLocked(false);
@@ -291,14 +320,14 @@ const Client = struct {
                     .stdout = .pipe,
                     .stderr = .ignore,
                 });
-                self.transport = .{ .stdio = child };
+                const job = if (comptime builtin.os.tag == .windows) (if (child.id) |h| winjob.attach(&.{h}) else null) else null;
+                self.transport = .{ .stdio = .{ .child = child, .job = job } };
             },
             .streamable_http => {
                 self.transport = .{ .streamable_http = try http_transport.StreamableHttpTransport.init(self.allocator, self.io, &self.spec) };
             },
             .sse => {
-                self.transport = .sse_unimplemented;
-                return error.UnsupportedTransport;
+                self.transport = .{ .sse = try sse_transport.SseTransport.init(self.allocator, self.io, &self.spec) };
             },
         }
         self.next_id = 1;
@@ -317,6 +346,11 @@ const Client = struct {
         self.sendInitializedNotificationLocked();
 
         // 3. tools/list
+        try self.refreshToolsLocked(arena);
+        self.state = .up;
+    }
+
+    fn refreshToolsLocked(self: *Client, arena: std.mem.Allocator) !void {
         const list_id = self.nextReqId();
         const list_req = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/list\",\"params\":{{}}}}", .{list_id});
         const list_resp = try self.requestLocked(arena, list_id, list_req, false);
@@ -349,13 +383,21 @@ const Client = struct {
                 }
             }
         }
-        self.state = .up;
+    }
+
+    fn refreshIfStaleLocked(self: *Client) void {
+        if (self.state != .up) return;
+        if (!self.tools_stale.swap(false, .acq_rel)) return;
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        self.refreshToolsLocked(arena_state.allocator()) catch {};
     }
 };
 
 pub const Gateway = struct {
     allocator: std.mem.Allocator,
     clients: []Client,
+    tools_revision: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn init(allocator: std.mem.Allocator, io: Io, parent_env: *const std.process.Environ.Map, cfg: downstream_config.Config) !Gateway {
         const clients = try allocator.alloc(Client, cfg.servers.len);
@@ -363,7 +405,7 @@ pub const Gateway = struct {
             const initial_transport: TransportState = switch (spec.transport) {
                 .stdio => .{ .stdio = null },
                 .streamable_http => .{ .streamable_http = try http_transport.StreamableHttpTransport.init(allocator, io, &spec) },
-                .sse => .sse_unimplemented,
+                .sse => .{ .sse = try sse_transport.SseTransport.init(allocator, io, &spec) },
             };
             clients[i] = .{
                 .allocator = allocator,
@@ -392,6 +434,22 @@ pub const Gateway = struct {
         return self.clients.len;
     }
 
+    pub fn revision(self: *const Gateway) u64 {
+        return self.tools_revision.load(.acquire);
+    }
+
+    pub fn stateHash(self: *Gateway) u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (self.clients) |*c| {
+            c.lock();
+            defer c.unlock();
+            h.update(c.spec.name);
+            h.update(c.state.str());
+            h.update(std.mem.asBytes(&c.tools.items.len));
+        }
+        return h.final();
+    }
+
     pub fn startAll(self: *Gateway) void {
         for (self.clients) |*c| {
             if (!c.spec.enabled) continue;
@@ -417,6 +475,10 @@ pub const Gateway = struct {
             if (!c.spec.enabled) continue;
             c.lock();
             defer c.unlock();
+            if (c.tools_stale.load(.acquire)) {
+                c.refreshIfStaleLocked();
+                _ = self.tools_revision.fetchAdd(1, .acq_rel);
+            }
             for (c.tools.items) |t| {
                 if (!first.*) try out.append(allocator, ',');
                 first.* = false;
@@ -439,6 +501,10 @@ pub const Gateway = struct {
 
             c.lock();
             defer c.unlock();
+            if (c.tools_stale.load(.acquire)) {
+                c.refreshIfStaleLocked();
+                _ = self.tools_revision.fetchAdd(1, .acq_rel);
+            }
 
             var attempt: u8 = 0;
             while (attempt < 2) : (attempt += 1) {

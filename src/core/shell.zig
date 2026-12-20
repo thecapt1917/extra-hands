@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const guard = @import("guard.zig");
 const files_mod = @import("files.zig");
+const winjob = @import("winjob.zig");
 
 const max_task_output_bytes: usize = 256 * 1024;
 const max_done_tasks: usize = 32;
@@ -92,6 +93,7 @@ pub const Task = struct {
     done_flag: ?*std.atomic.Value(bool) = null,
     exit_code_flag: ?*std.atomic.Value(i32) = null,
     temp_script: ?[]const u8 = null,
+    job: winjob.Job = null,
 
     fn isDone(self: *const Task) bool {
         if (self.done_flag) |df| return df.load(.acquire);
@@ -139,6 +141,8 @@ pub const Task = struct {
             self.temp_script = null;
         }
         self.child = null;
+        if (self.job) |_| winjob.close(self.job);
+        self.job = null;
     }
 };
 
@@ -285,6 +289,10 @@ pub const TaskManager = struct {
             .stdout = .pipe,
             .stderr = .pipe,
         });
+        const child_job = if (builtin.os.tag == .windows and child.id != null)
+            winjob.attach(&.{child.id.?})
+        else
+            null;
 
         const task = try self.allocator.create(Task);
         task.* = .{
@@ -294,6 +302,7 @@ pub const TaskManager = struct {
             .status = try self.allocator.dupe(u8, "running"),
             .child = child,
             .temp_script = temp_script,
+            .job = child_job,
         };
         self.lock();
         self.tasks.append(self.allocator, task) catch |err| {
@@ -484,7 +493,7 @@ const win_kernel32 = if (builtin.os.tag == .windows) struct {
 } else struct {};
 
 fn killProcessTree(allocator: std.mem.Allocator, io: Io, child: *std.process.Child) void {
-    if (builtin.os.tag == .windows) {
+    if (comptime builtin.os.tag == .windows) {
         if (child.id) |handle| {
             const pid = win_kernel32.GetProcessId(handle);
             if (pid != 0) {

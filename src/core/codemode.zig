@@ -4,6 +4,7 @@ const Io = std.Io;
 const config = @import("../config.zig");
 const files_mod = @import("files.zig");
 const runtime_mod = @import("runtime.zig");
+const winjob = @import("winjob.zig");
 
 pub const max_calls: usize = 64;
 pub const max_mem_ops: usize = 256;
@@ -51,6 +52,7 @@ pub const ActiveExec = struct {
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(2),
     killed: bool = false,
+    job: winjob.Job = null,
 
     fn release(self: *ActiveExec, a: std.mem.Allocator) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
@@ -102,12 +104,15 @@ const ExecJob = struct {
 
         mgr.lock();
         if (self.active.child) |*c| {
+            winjob.terminate(self.active.job);
             if (!self.active.killed) {
                 c.kill(mgr.io);
                 self.active.killed = true;
             }
             self.active.child = null;
         }
+        winjob.close(self.active.job);
+        self.active.job = null;
         for (mgr.active.items, 0..) |act, i| {
             if (act == self.active) {
                 _ = mgr.active.orderedRemove(i);
@@ -186,10 +191,81 @@ const WorkerWatchdog = struct {
         if (self.active.child) |*c| {
             if (!self.active.killed and !self.active.canceled.load(.acquire)) {
                 self.active.timed_out.store(true, .release);
+                winjob.terminate(self.active.job);
                 c.kill(self.io);
                 self.active.killed = true;
             }
         }
+    }
+};
+
+const CallShared = struct {
+    io: Io,
+    writer: *Io.File.Writer,
+    write_locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    in_flight: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    tool_errors: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+    fn lockWrite(self: *CallShared) void {
+        while (self.write_locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlockWrite(self: *CallShared) void {
+        self.write_locked.store(false, .release);
+    }
+
+    fn writeLine(self: *CallShared, bytes: []const u8) void {
+        self.lockWrite();
+        defer self.unlockWrite();
+        self.writer.interface.writeAll(bytes) catch return;
+        self.writer.interface.flush() catch {};
+    }
+};
+
+const CallCtx = struct {
+    shared: *CallShared,
+    rt: *runtime_mod.Runtime,
+    session_id: []const u8,
+    invoke: InvokeFn,
+    id_num: i64,
+    name: []const u8,
+    args_val: ?std.json.Value,
+
+    fn run(self: *CallCtx) void {
+        defer std.heap.smp_allocator.destroy(self);
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        while (true) {
+            const cur = self.shared.in_flight.load(.acquire);
+            if (cur >= max_concurrent_calls) {
+                self.shared.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+                continue;
+            }
+            if (self.shared.in_flight.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) break;
+        }
+        defer _ = self.shared.in_flight.fetchSub(1, .acq_rel);
+
+        var raw_args_buf: std.ArrayList(u8) = .empty;
+        if (self.args_val) |av| {
+            appendValueJson(a, &raw_args_buf, av) catch {};
+        } else {
+            raw_args_buf.appendSlice(a, "{}") catch {};
+        }
+        const res = self.invoke(a, self.rt, self.session_id, self.name, self.args_val, raw_args_buf.items) catch |err| InvokeResult{
+            .text = @errorName(err),
+            .is_error = true,
+        };
+        if (res.is_error) _ = self.shared.tool_errors.fetchAdd(1, .acq_rel);
+        var resp: std.ArrayList(u8) = .empty;
+        const pfx = std.fmt.allocPrint(a, "{{\"id\":{d},\"text\":", .{self.id_num}) catch return;
+        resp.appendSlice(a, pfx) catch return;
+        config.appendJsonString(a, &resp, res.text) catch return;
+        resp.appendSlice(a, if (res.is_error) ",\"isError\":true}\n" else ",\"isError\":false}\n") catch return;
+        self.shared.writeLine(resp.items);
     }
 };
 
@@ -227,6 +303,7 @@ pub const Manager = struct {
         self.lock();
         for (self.active.items) |act| {
             if (act.child) |*c| {
+                winjob.terminate(act.job);
                 if (!act.killed) {
                     c.kill(self.io);
                     act.killed = true;
@@ -407,6 +484,7 @@ pub const Manager = struct {
             child.kill(self.io);
             return error.WorkerPipeFailed;
         };
+        const child_job = if (comptime builtin.os.tag == .windows) (if (child.id) |h| winjob.attach(&.{h}) else null) else null;
         var stderr_capture: ?*StderrCapture = null;
         var stderr_thread: ?std.Thread = null;
         if (child.stderr) |serr| {
@@ -425,7 +503,9 @@ pub const Manager = struct {
 
         self.lock();
         if (job.active.canceled.load(.acquire)) {
+            winjob.terminate(child_job);
             child.kill(self.io);
+            winjob.close(child_job);
             self.unlock();
             var out: std.ArrayList(u8) = .empty;
             try out.appendSlice(allocator, "{\"execution_id\":");
@@ -435,6 +515,7 @@ pub const Manager = struct {
             return;
         }
         job.active.child = child;
+        job.active.job = child_job;
         self.unlock();
 
         var wd_stop = std.atomic.Value(bool).init(false);
@@ -455,6 +536,12 @@ pub const Manager = struct {
         var writer: Io.File.Writer = .init(sin, self.io, &wbuf);
         var rbuf: [16 * 1024]u8 = undefined;
         var reader: Io.File.Reader = .init(sout, self.io, &rbuf);
+        var shared = CallShared{ .io = self.io, .writer = &writer };
+        var call_threads: std.ArrayList(std.Thread) = .empty;
+        defer {
+            for (call_threads.items) |t| t.join();
+            call_threads.deinit(allocator);
+        }
 
         // 1. Send startup request: {"code": "...", "tool_timeout_ms": 65000}
         var init_msg: std.ArrayList(u8) = .empty;
@@ -519,37 +606,80 @@ pub const Manager = struct {
                     const p = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"text\":\"call limit ({d}) exceeded\",\"isError\":true,\"fatal\":true}}\n", .{ id_num, max_calls });
                     defer allocator.free(p);
                     try resp.appendSlice(allocator, p);
+                    try writer.interface.writeAll(resp.items);
+                    try writer.interface.flush();
                 } else if (hasConfirmTrue(args_val)) {
                     tool_errors += 1;
                     const p = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"text\":\"Confirm: true is blocked inside Code Mode\",\"isError\":true,\"fatal\":true}}\n", .{id_num});
                     defer allocator.free(p);
                     try resp.appendSlice(allocator, p);
+                    try writer.interface.writeAll(resp.items);
+                    try writer.interface.flush();
                 } else if (std.mem.eql(u8, name, "execute") or std.mem.eql(u8, name, "poll_execution") or std.mem.eql(u8, name, "cancel_execution")) {
                     tool_errors += 1;
                     const p = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"text\":\"recursive execute calls are blocked\",\"isError\":true,\"fatal\":true}}\n", .{id_num});
                     defer allocator.free(p);
                     try resp.appendSlice(allocator, p);
+                    try writer.interface.writeAll(resp.items);
+                    try writer.interface.flush();
                 } else {
-                    var raw_args_buf: std.ArrayList(u8) = .empty;
-                    defer raw_args_buf.deinit(allocator);
-                    if (args_val) |av| {
-                        try appendValueJson(allocator, &raw_args_buf, av);
-                    } else {
-                        try raw_args_buf.appendSlice(allocator, "{}");
-                    }
-                    const res = invoke(allocator, rt, session_id, name, args_val, raw_args_buf.items) catch |err| InvokeResult{
-                        .text = @errorName(err),
-                        .is_error = true,
+                    const ctx = std.heap.smp_allocator.create(CallCtx) catch {
+                        // Fallback: run synchronously if allocation fails.
+                        var raw_args_buf: std.ArrayList(u8) = .empty;
+                        defer raw_args_buf.deinit(allocator);
+                        if (args_val) |av| {
+                            try appendValueJson(allocator, &raw_args_buf, av);
+                        } else {
+                            try raw_args_buf.appendSlice(allocator, "{}");
+                        }
+                        const res = invoke(allocator, rt, session_id, name, args_val, raw_args_buf.items) catch |err| InvokeResult{
+                            .text = @errorName(err),
+                            .is_error = true,
+                        };
+                        if (res.is_error) tool_errors += 1;
+                        const p = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"text\":", .{id_num});
+                        defer allocator.free(p);
+                        try resp.appendSlice(allocator, p);
+                        try config.appendJsonString(allocator, &resp, res.text);
+                        try resp.appendSlice(allocator, if (res.is_error) ",\"isError\":true}\n" else ",\"isError\":false}\n");
+                        try writer.interface.writeAll(resp.items);
+                        try writer.interface.flush();
+                        return;
                     };
-                    if (res.is_error) tool_errors += 1;
-                    const p = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"text\":", .{id_num});
-                    defer allocator.free(p);
-                    try resp.appendSlice(allocator, p);
-                    try config.appendJsonString(allocator, &resp, res.text);
-                    try resp.appendSlice(allocator, if (res.is_error) ",\"isError\":true}\n" else ",\"isError\":false}\n");
+                    ctx.* = .{
+                        .shared = &shared,
+                        .rt = rt,
+                        .session_id = session_id,
+                        .invoke = invoke,
+                        .id_num = id_num,
+                        .name = name,
+                        .args_val = args_val,
+                    };
+                    const th = std.Thread.spawn(.{}, CallCtx.run, .{ctx}) catch {
+                        std.heap.smp_allocator.destroy(ctx);
+                        var raw_args_buf: std.ArrayList(u8) = .empty;
+                        defer raw_args_buf.deinit(allocator);
+                        if (args_val) |av| {
+                            try appendValueJson(allocator, &raw_args_buf, av);
+                        } else {
+                            try raw_args_buf.appendSlice(allocator, "{}");
+                        }
+                        const res = invoke(allocator, rt, session_id, name, args_val, raw_args_buf.items) catch |err| InvokeResult{
+                            .text = @errorName(err),
+                            .is_error = true,
+                        };
+                        if (res.is_error) tool_errors += 1;
+                        const p = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"text\":", .{id_num});
+                        defer allocator.free(p);
+                        try resp.appendSlice(allocator, p);
+                        try config.appendJsonString(allocator, &resp, res.text);
+                        try resp.appendSlice(allocator, if (res.is_error) ",\"isError\":true}\n" else ",\"isError\":false}\n");
+                        try writer.interface.writeAll(resp.items);
+                        try writer.interface.flush();
+                        return;
+                    };
+                    try call_threads.append(allocator, th);
                 }
-                try writer.interface.writeAll(resp.items);
-                try writer.interface.flush();
             } else if (std.mem.eql(u8, msg_type, "mem")) {
                 const id_num: i64 = if (obj.get("id")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
                 const op: []const u8 = if (obj.get("op")) |ov| (if (ov == .string) ov.string else "") else "";
@@ -633,6 +763,9 @@ pub const Manager = struct {
             t.join();
             stderr_thread = null;
         }
+        for (call_threads.items) |t| t.join();
+        call_threads.clearRetainingCapacity();
+        tool_errors += shared.tool_errors.load(.acquire);
 
         if (job.active.timed_out.load(.acquire)) {
             final_status = "error";
@@ -717,6 +850,7 @@ pub const Manager = struct {
             if (std.mem.eql(u8, act.scope, scope) and std.mem.eql(u8, act.id, id)) {
                 act.canceled.store(true, .release);
                 if (act.child) |*c| {
+                    winjob.terminate(act.job);
                     if (!act.killed) {
                         c.kill(self.io);
                         act.killed = true;

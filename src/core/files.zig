@@ -30,6 +30,8 @@ pub fn utf8Floor(s: []const u8, idx: usize) usize {
     return i;
 }
 
+pub const ReadMode = enum { head, tail };
+
 pub fn readFile(
     allocator: std.mem.Allocator,
     io: Io,
@@ -38,6 +40,22 @@ pub fn readFile(
     end_line_opt: ?usize,
     byte_offset_opt: ?usize,
 ) !ReadResult {
+    return readFileMode(allocator, io, abs_path, start_line_opt, end_line_opt, byte_offset_opt, .head, null);
+}
+
+pub fn readFileMode(
+    allocator: std.mem.Allocator,
+    io: Io,
+    abs_path: []const u8,
+    start_line_opt: ?usize,
+    end_line_opt: ?usize,
+    byte_offset_opt: ?usize,
+    mode: ReadMode,
+    lines_opt: ?usize,
+) !ReadResult {
+    if (mode == .tail and (start_line_opt != null or end_line_opt != null or byte_offset_opt != null)) {
+        return error.ConflictingReadArgs;
+    }
     // Check image magic first if within image size cap.
     const stat = try Io.Dir.statFile(Io.Dir.cwd(), io, abs_path, .{});
     if (stat.kind != .file) return error.NotARegularFile;
@@ -46,12 +64,12 @@ pub fn readFile(
         if (detectImageMime(raw)) |mime| {
             return .{ .image = .{ .mime = mime, .data = raw } };
         }
-        return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt) };
+        return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt, mode, lines_opt) };
     }
     const raw = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, abs_path, allocator, .limited(max_text_file_bytes));
     defer allocator.free(raw);
     if (detectImageMime(raw) != null) return error.ImageTooLarge;
-    return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt) };
+    return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt, mode, lines_opt) };
 }
 
 fn formatTextWindow(
@@ -61,6 +79,8 @@ fn formatTextWindow(
     start_line_opt: ?usize,
     end_line_opt: ?usize,
     byte_offset_opt: ?usize,
+    mode: ReadMode,
+    lines_opt: ?usize,
 ) ![]const u8 {
     // Count total lines and build selected slice.
     var lines: std.ArrayList([]const u8) = .empty;
@@ -74,15 +94,45 @@ fn formatTextWindow(
         _ = lines.pop();
     }
     const total = lines.items.len;
-    const start_line = @max(@as(usize, 1), start_line_opt orelse 1);
     if (total == 0) {
         return std.fmt.allocPrint(allocator, "Empty file: {s}", .{abs_path});
     }
+    if (mode == .tail) {
+        const want_lines = @max(@as(usize, 1), @min(max_read_lines, lines_opt orelse max_read_lines));
+        const first = if (total > want_lines) total - want_lines + 1 else 1;
+        var numbered_tail: std.ArrayList(u8) = .empty;
+        defer numbered_tail.deinit(allocator);
+        var ln = first;
+        while (ln <= total) : (ln += 1) {
+            const chunk = try std.fmt.allocPrint(allocator, "{d}: {s}\n", .{ ln, lines.items[ln - 1] });
+            defer allocator.free(chunk);
+            try numbered_tail.appendSlice(allocator, chunk);
+        }
+        const header = try std.fmt.allocPrint(allocator, "Lines {d}-{d} of {d} from {s}\n", .{ first, total, total, abs_path });
+        defer allocator.free(header);
+        var out_tail: std.ArrayList(u8) = .empty;
+        errdefer out_tail.deinit(allocator);
+        try out_tail.appendSlice(allocator, header);
+        const body = std.mem.trimEnd(u8, numbered_tail.items, "\n");
+        if (body.len > max_read_bytes) {
+            const cut = utf8Floor(body, body.len - max_read_bytes);
+            try out_tail.appendSlice(allocator, "[Truncated: showing last ");
+            const note = try std.fmt.allocPrint(allocator, "{d} bytes of tail.]\n", .{body.len - cut});
+            defer allocator.free(note);
+            try out_tail.appendSlice(allocator, note);
+            try out_tail.appendSlice(allocator, std.mem.trimStart(u8, body[cut..], "\n"));
+        } else {
+            try out_tail.appendSlice(allocator, body);
+        }
+        return out_tail.toOwnedSlice(allocator);
+    }
+    const start_line = @max(@as(usize, 1), start_line_opt orelse 1);
     if (start_line > total) {
         return std.fmt.allocPrint(allocator, "StartLine {d} exceeds file length ({d} lines) for {s}", .{ start_line, total, abs_path });
     }
-    const requested_end = end_line_opt orelse (start_line + max_read_lines - 1);
-    const capped_end = @min(total, @min(requested_end, start_line + max_read_lines - 1));
+    const max_lines_window = @max(@as(usize, 1), @min(max_read_lines, lines_opt orelse max_read_lines));
+    const requested_end = end_line_opt orelse (start_line + max_lines_window - 1);
+    const capped_end = @min(total, @min(requested_end, start_line + max_lines_window - 1));
     const lines_truncated = capped_end < total;
 
     var numbered: std.ArrayList(u8) = .empty;
@@ -211,6 +261,66 @@ pub fn editFile(
         abs_path,
         replaced,
         if (replaced == 1) "" else "s",
+    });
+}
+
+pub const EditOp = struct {
+    target: []const u8,
+    replacement: []const u8,
+    replace_all: bool = false,
+};
+
+/// Applies all edits atomically: validates every rule on an in-memory copy, then writes once.
+pub fn editFileMulti(
+    allocator: std.mem.Allocator,
+    io: Io,
+    abs_path: []const u8,
+    edits: []const EditOp,
+) ![]const u8 {
+    if (edits.len == 0 or edits.len > 50) return error.InvalidEdits;
+    const raw = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, abs_path, allocator, .limited(max_text_file_bytes));
+    defer allocator.free(raw);
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidUtf8;
+
+    const has_bom = std.mem.startsWith(u8, raw, "\xEF\xBB\xBF");
+    var body: []u8 = try allocator.dupe(u8, if (has_bom) raw[3..] else raw);
+    defer allocator.free(body);
+
+    var total_replaced: usize = 0;
+    for (edits, 0..) |e, idx| {
+        if (e.target.len == 0) return error.EmptyTarget;
+        const count = std.mem.count(u8, body, e.target);
+        if (count == 0) return error.TargetNotFoundAtIndex;
+        if (!e.replace_all and count > 1) return error.TargetNotUniqueAtIndex;
+        _ = idx;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        var pos: usize = 0;
+        var replaced: usize = 0;
+        while (std.mem.indexOfPos(u8, body, pos, e.target)) |hit| {
+            try out.appendSlice(allocator, body[pos..hit]);
+            try out.appendSlice(allocator, e.replacement);
+            pos = hit + e.target.len;
+            replaced += 1;
+            if (!e.replace_all) break;
+        }
+        try out.appendSlice(allocator, body[pos..]);
+        allocator.free(body);
+        body = try out.toOwnedSlice(allocator);
+        total_replaced += replaced;
+    }
+
+    var final_out: std.ArrayList(u8) = .empty;
+    defer final_out.deinit(allocator);
+    if (has_bom) try final_out.appendSlice(allocator, "\xEF\xBB\xBF");
+    try final_out.appendSlice(allocator, body);
+    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = abs_path, .data = final_out.items });
+    return std.fmt.allocPrint(allocator, "Edited {s} ({d} replacement{s} across {d} edit{s})", .{
+        abs_path,
+        total_replaced,
+        if (total_replaced == 1) "" else "s",
+        edits.len,
+        if (edits.len == 1) "" else "s",
     });
 }
 

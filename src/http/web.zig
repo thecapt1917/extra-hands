@@ -12,6 +12,7 @@ const session_ttl_seconds: i64 = 12 * 60 * 60;
 const max_failures: usize = 10;
 const failure_window_seconds: i64 = 60;
 const max_tracked_keys: usize = 256;
+const max_live_streams: usize = 32;
 
 pub const SessionInfo = struct {
     id: []const u8,
@@ -132,6 +133,7 @@ pub const SessionStore = struct {
     io: Io,
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     sessions: std.ArrayList(Session) = .empty,
+    live_streams: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn init(allocator: std.mem.Allocator, io: Io) SessionStore {
         return .{ .allocator = allocator, .io = io };
@@ -245,6 +247,17 @@ pub const SessionStore = struct {
             }
         }
     }
+
+    pub fn acquireLive(self: *SessionStore) bool {
+        const cur = self.live_streams.load(.acquire);
+        if (cur >= max_live_streams) return false;
+        _ = self.live_streams.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
+    pub fn releaseLive(self: *SessionStore) void {
+        _ = self.live_streams.fetchSub(1, .acq_rel);
+    }
 };
 
 pub fn extractSessionCookie(cookie_header: ?[]const u8) ?[]const u8 {
@@ -272,14 +285,19 @@ pub fn appendHtmlEscaped(allocator: std.mem.Allocator, out: *std.ArrayList(u8), 
     }
 }
 
-pub const font_links =
-    \\<link rel="preconnect" href="https://fonts.googleapis.com">
-    \\<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    \\<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:wght@400;500&display=swap" rel="stylesheet">
+pub const favicon_link = "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\">";
+
+pub const theme_head_script =
+    \\<script>(function(){var t=null;try{t=localStorage.getItem('eh_theme');}catch(e){}if(t!=='dark'&&t!=='light')t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';document.documentElement.dataset.theme=t;})();</script>
+;
+
+pub const theme_toggle_script =
+    \\<script>(function(){var b=document.getElementById('theme-toggle');function upd(){var d=document.documentElement.dataset.theme==='dark';if(b){b.textContent=d?'Light':'Dark';b.setAttribute('aria-pressed',d?'true':'false');}}if(b){b.addEventListener('click',function(){var n=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=n;try{localStorage.setItem('eh_theme',n);}catch(e){}upd();});}upd();})();</script>
 ;
 
 pub const base_css =
     \\:root{
+    \\  color-scheme:light;
     \\  --color-primary:#141413;
     \\  --color-on-primary:#faf9f5;
     \\  --color-charcoal:#30302e;
@@ -368,7 +386,8 @@ pub const base_css =
     \\.kbd-hint{position:absolute;right:6px;pointer-events:none;font-family:var(--font-mono);font-size:10px;color:var(--color-ink-subtle);border:1px solid var(--color-hairline);border-radius:3px;padding:0 3px;line-height:14px}
     \\/* Compact audit log rows */
     \\.log-head{display:grid;grid-template-columns:138px minmax(110px,140px) minmax(80px,120px) minmax(0,1fr);gap:10px;padding:6px 20px;border-bottom:1px solid var(--color-hairline-strong);font-family:var(--font-mono);font-size:10px;letter-spacing:.3px;text-transform:uppercase;color:var(--color-ink-muted);background:var(--color-canvas)}
-    \\.log-list{display:flex;flex-direction:column}
+    \\.log-list{display:flex;flex-direction:column;max-height:60vh;overflow-y:auto}
+    \\.log-head{position:sticky;top:0;z-index:2}
     \\.log-row{border-bottom:1px solid var(--color-hairline);background:var(--color-canvas)}
     \\.log-row.err{background:var(--color-surface-card)}
     \\.log-row summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:138px minmax(110px,140px) minmax(80px,120px) minmax(0,1fr);gap:10px;align-items:center;padding:7px 20px;font-size:12px;line-height:18px}
@@ -412,6 +431,25 @@ pub const base_css =
     \\.footer{background:var(--color-surface-dark);color:var(--color-ink-subtle);margin-top:auto}
     \\.footer-inner{max-width:1440px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;line-height:18px;border-top:1px solid var(--color-hairline-dark)}
     \\.footer-inner .label{font-family:var(--font-mono);font-size:10.5px;letter-spacing:.3px;text-transform:uppercase;color:var(--color-ink-faint)}
+    \\:root[data-theme="dark"]{
+    \\  color-scheme:dark;
+    \\  --color-primary:#faf9f5;
+    \\  --color-on-primary:#141413;
+    \\  --color-charcoal:#e8e6dc;
+    \\  --color-control-dark:#f5f4ed;
+    \\  --color-canvas:#141413;
+    \\  --color-surface-card:#1d1d1b;
+    \\  --color-surface-strong:#2a2a27;
+    \\  --color-surface-dark:#faf9f5;
+    \\  --color-hairline:#30302e;
+    \\  --color-hairline-strong:#3d3d3a;
+    \\  --color-hairline-dark:#dedcd1;
+    \\  --color-ink:#faf9f5;
+    \\  --color-ink-muted:#b0aea5;
+    \\  --color-ink-subtle:#87867f;
+    \\  --color-ink-faint:#5e5d59;
+    \\}
+    \\.theme-toggle{position:fixed;top:16px;right:20px;z-index:40}
     \\@media(max-width:1080px){
     \\  .workspace{grid-template-columns:1fr}
     \\  .pane-main{border-right:0;border-bottom:1px solid var(--color-hairline)}
@@ -442,10 +480,14 @@ pub fn loginPageHtml(allocator: std.mem.Allocator, err_msg: []const u8) ![]u8 {
     try out.appendSlice(allocator, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
         "<title>Extra Hands — Audit Login</title>");
-    try out.appendSlice(allocator, font_links);
+    try out.appendSlice(allocator, favicon_link);
     try out.appendSlice(allocator, "<style>");
     try out.appendSlice(allocator, base_css);
-    try out.appendSlice(allocator, "</style></head><body>" ++
+    try out.appendSlice(allocator, "</style>");
+    try out.appendSlice(allocator, theme_head_script);
+    try out.appendSlice(allocator,
+        "</head><body>" ++
+        "<button class=\"toggle-btn theme-toggle\" id=\"theme-toggle\" type=\"button\" aria-pressed=\"false\">Dark</button>" ++
         "<main class=\"auth-wrap\"><section class=\"auth-card\">" ++
         "<span class=\"pill-ink\">Monitor Console</span>" ++
         "<h1>Extra Hands</h1>" ++
@@ -464,8 +506,10 @@ pub fn loginPageHtml(allocator: std.mem.Allocator, err_msg: []const u8) ![]u8 {
         "<footer class=\"footer\"><div class=\"footer-inner\">" ++
         "<span class=\"label\">Extra Hands &middot; Local MCP Server</span>" ++
         "<span>Session cookies are invalidated on sign out.</span>" ++
-        "</div></footer></body></html>",
+        "</div></footer>",
     );
+    try out.appendSlice(allocator, theme_toggle_script);
+    try out.appendSlice(allocator, "</body></html>");
     return out.toOwnedSlice(allocator);
 }
 
@@ -486,7 +530,7 @@ pub const TokenRow = struct {
     refresh_expires_at: i64,
 };
 
-pub fn dashboardHtml(
+pub fn dashboardLiveHtml(
     allocator: std.mem.Allocator,
     rt: *runtime_mod.Runtime,
     tasks: *shell_mod.TaskManager,
@@ -496,14 +540,6 @@ pub fn dashboardHtml(
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-
-    try out.appendSlice(allocator, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
-        "<title>Extra Hands — Monitor</title>");
-    try out.appendSlice(allocator, font_links);
-    try out.appendSlice(allocator, "<style>");
-    try out.appendSlice(allocator, base_css);
-    try out.appendSlice(allocator, "</style></head><body>");
 
     // Snapshot counts briefly without holding locks during formatting.
     var total_tasks: usize = 0;
@@ -534,44 +570,14 @@ pub fn dashboardHtml(
         total_mem_keys = rt.memories.items.len;
         for (rt.memories.items) |m| total_mem_bytes += m.raw_json.len;
     }
-    var total_calls: usize = 0;
-    var error_calls: usize = 0;
+    var total_calls: u64 = 0;
+    var error_calls: u64 = 0;
     {
         rt.audit.lock();
         defer rt.audit.unlock();
-        total_calls = rt.audit.entries.items.len;
-        for (rt.audit.entries.items) |e| {
-            if (e.is_error) error_calls += 1;
-        }
+        total_calls = rt.audit.total_calls;
+        error_calls = rt.audit.total_errors;
     }
-
-    // Sticky compact top bar
-    try out.appendSlice(allocator,
-        "<header class=\"topbar\"><div class=\"topbar-inner\">" ++
-        "<div class=\"top-left\">" ++
-        "<a class=\"brand\" href=\"/web/\"><img class=\"brand-mark\" src=\"/icon.svg\" alt=\"\">Extra Hands</a>" ++
-        "<span class=\"sep\"></span>" ++
-        "<span class=\"ws-chip\" title=\"Active workspace\"><span class=\"ws-path\" id=\"ws-path\">",
-    );
-    try appendHtmlEscaped(allocator, &out, rt.workspace);
-    const sandbox_pills = try std.fmt.allocPrint(
-        allocator,
-        "</span><button class=\"copy-btn\" id=\"copy-ws\" type=\"button\">Copy</button></span>" ++
-        "<span class=\"pill-tag hide-sm\">Sandbox: {s}</span>" ++
-        "<span class=\"pill-tag hide-sm\">YOLO: {}</span>" ++
-        "</div><div class=\"top-right\">" ++
-        "<button class=\"toggle-btn\" id=\"refresh-toggle\" type=\"button\" title=\"Toggle 10s auto-refresh\"><span class=\"dot\"></span>Auto 10s</button>" ++
-        "<button class=\"btn btn-secondary btn-sm\" id=\"refresh-now\" type=\"button\" title=\"Refresh now\">Refresh</button>" ++
-        "<form method=\"POST\" action=\"/web/logout\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"",
-        .{ rt.sandbox_mode.str(), rt.yolo },
-    );
-    defer allocator.free(sandbox_pills);
-    try out.appendSlice(allocator, sandbox_pills);
-    try appendHtmlEscaped(allocator, &out, csrf);
-    try out.appendSlice(allocator,
-        "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Sign out</button></form>" ++
-        "</div></div></header>",
-    );
 
     // Compact 4-cell hairline status ribbon
     const ribbon = try std.fmt.allocPrint(
@@ -636,12 +642,12 @@ pub fn dashboardHtml(
             "<span class=\"pane-count\">Click a row to inspect</span></div>" ++
             "<div class=\"toolbar\">" ++
             "<div class=\"filter-group\" role=\"group\" aria-label=\"Filter tool calls\">" ++
-            "<button class=\"filter-btn active\" type=\"button\" data-filter=\"all\">All</button>" ++
-            "<button class=\"filter-btn\" type=\"button\" data-filter=\"err\">Errors ({d})</button>" ++
-            "<button class=\"filter-btn\" type=\"button\" data-filter=\"ok\">OK</button></div>" ++
-            "<div class=\"search-wrap\"><input class=\"search-input\" id=\"audit-search\" type=\"search\" placeholder=\"Filter tool, session, args...\"><span class=\"kbd-hint\">/</span></div>" ++
+            "<button class=\"filter-btn active\" type=\"button\" data-filter=\"all\" aria-pressed=\"true\">All</button>" ++
+            "<button class=\"filter-btn\" type=\"button\" data-filter=\"err\" aria-pressed=\"false\">Errors ({d})</button>" ++
+            "<button class=\"filter-btn\" type=\"button\" data-filter=\"ok\" aria-pressed=\"false\">OK</button></div>" ++
+            "<div class=\"search-wrap\"><input class=\"search-input\" id=\"audit-search\" type=\"search\" placeholder=\"Filter tool, session, args...\" aria-label=\"Filter tool calls\"><span class=\"kbd-hint\">/</span></div>" ++
             "</div>",
-            .{ rt.audit.entries.items.len, rt.audit.entries.items.len, error_calls },
+            .{ rt.audit.entries.items.len, total_calls, error_calls },
         );
         defer allocator.free(head);
         try out.appendSlice(allocator, head);
@@ -650,8 +656,8 @@ pub fn dashboardHtml(
             try out.appendSlice(allocator, "<p class=\"empty-sm\">No tool calls recorded yet. Activity from connected MCP clients appears here automatically.</p>");
         } else {
             try out.appendSlice(allocator,
-                "<div class=\"log-head\"><span>Time (UTC)</span><span>Tool</span><span>Session</span><span>Args</span></div>" ++
-                "<div class=\"log-list\" id=\"audit-list\">",
+                "<div class=\"log-list\" id=\"audit-list\">" ++
+                "<div class=\"log-head\"><span>Time (UTC)</span><span>Tool</span><span>Session</span><span>Args</span></div>",
             );
             var i: usize = rt.audit.entries.items.len;
             while (i > 0) {
@@ -710,7 +716,7 @@ pub fn dashboardHtml(
                 try appendHtmlEscaped(allocator, &out, t.status);
                 try out.appendSlice(allocator, "</span></span>");
                 if (is_run) {
-                    try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/tasks/kill\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                    try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/tasks/kill\" style=\"margin:0\" onsubmit=\"return confirm('Kill this background task?')\"><input type=\"hidden\" name=\"csrf\" value=\"");
                     try appendHtmlEscaped(allocator, &out, csrf);
                     try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"id\" value=\"");
                     try appendHtmlEscaped(allocator, &out, t.id);
@@ -756,9 +762,9 @@ pub fn dashboardHtml(
                 const pt = try std.fmt.allocPrint(
                     allocator,
                     "</h3><span class=\"pane-count\">{d}/{d}</span></div>" ++
-                    "<div class=\"plan-progress\"><div class=\"plan-progress-fill\" style=\"width:{d}%\"></div></div>" ++
+                    "<div class=\"plan-progress\" role=\"progressbar\" aria-label=\"Plan progress\" aria-valuemin=\"0\" aria-valuemax=\"{d}\" aria-valuenow=\"{d}\"><div class=\"plan-progress-fill\" style=\"width:{d}%\"></div></div>" ++
                     "<ul class=\"plan-steps\">",
-                    .{ done_s, p.steps.len, pct },
+                    .{ done_s, p.steps.len, done_s, p.steps.len, pct },
                 );
                 defer allocator.free(pt);
                 try out.appendSlice(allocator, pt);
@@ -872,7 +878,7 @@ pub fn dashboardHtml(
                 const refresh_iso = audit_mod.formatIsoUtc(allocator, row.refresh_expires_at) catch try allocator.dupe(u8, "");
                 defer allocator.free(refresh_iso);
                 try appendHtmlEscaped(allocator, &out, refresh_iso);
-                try out.appendSlice(allocator, "</td><td><form method=\"POST\" action=\"/web/tokens/revoke\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                try out.appendSlice(allocator, "</td><td><form method=\"POST\" action=\"/web/tokens/revoke\" style=\"margin:0\" onsubmit=\"return confirm('Revoke all tokens for this client?')\"><input type=\"hidden\" name=\"csrf\" value=\"");
                 try appendHtmlEscaped(allocator, &out, csrf);
                 try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"client_id\" value=\"");
                 try appendHtmlEscaped(allocator, &out, row.client_id);
@@ -883,26 +889,94 @@ pub fn dashboardHtml(
         try out.appendSlice(allocator, "</div></section>");
     }
 
+    try out.appendSlice(allocator, "</aside></main></div>");
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn dashboardHtml(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.Runtime,
+    tasks: *shell_mod.TaskManager,
+    gateway: ?*gateway_mod.Gateway,
+    csrf: []const u8,
+    token_rows: []const TokenRow,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+        "<title>Extra Hands — Monitor</title>");
+    try out.appendSlice(allocator, favicon_link);
+    try out.appendSlice(allocator, "<style>");
+    try out.appendSlice(allocator, base_css);
+    try out.appendSlice(allocator, "</style>");
+    try out.appendSlice(allocator, theme_head_script);
     try out.appendSlice(allocator,
-        "</aside></main></div>" ++
+        "</head><body>" ++
+        "<header class=\"topbar\"><div class=\"topbar-inner\">" ++
+        "<div class=\"top-left\">" ++
+        "<a class=\"brand\" href=\"/web/\"><img class=\"brand-mark\" src=\"/icon.svg\" alt=\"\">Extra Hands</a>" ++
+        "<span class=\"sep\"></span>" ++
+        "<span class=\"ws-chip\" title=\"Active workspace\"><span class=\"ws-path\" id=\"ws-path\">",
+    );
+    try appendHtmlEscaped(allocator, &out, rt.workspace);
+    const sandbox_pills = try std.fmt.allocPrint(
+        allocator,
+        "</span><button class=\"copy-btn\" id=\"copy-ws\" type=\"button\">Copy</button></span>" ++
+        "<span class=\"pill-tag hide-sm\">Sandbox: {s}</span>" ++
+        "<span class=\"pill-tag hide-sm\">YOLO: {}</span>" ++
+        "</div><div class=\"top-right\">" ++
+        "<button class=\"toggle-btn\" id=\"theme-toggle\" type=\"button\" aria-pressed=\"false\">Dark</button>" ++
+        "<button class=\"toggle-btn\" id=\"live-status\" type=\"button\" title=\"Live updates via EventSource\" aria-live=\"polite\"><span class=\"dot\"></span>Live</button>" ++
+        "<button class=\"btn btn-secondary btn-sm\" id=\"refresh-now\" type=\"button\" title=\"Refresh now\">Refresh</button>" ++
+        "<form method=\"POST\" action=\"/web/logout\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"",
+        .{ rt.sandbox_mode.str(), rt.yolo },
+    );
+    defer allocator.free(sandbox_pills);
+    try out.appendSlice(allocator, sandbox_pills);
+    try appendHtmlEscaped(allocator, &out, csrf);
+    try out.appendSlice(allocator,
+        "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Sign out</button></form>" ++
+        "</div></div></header>" ++
+        "<div id=\"live\">",
+    );
+    const live = try dashboardLiveHtml(allocator, rt, tasks, gateway, csrf, token_rows);
+    defer allocator.free(live);
+    try out.appendSlice(allocator, live);
+    try out.appendSlice(allocator,
+        "</div>" ++
         "<footer class=\"footer\"><div class=\"footer-inner\">" ++
         "<span class=\"label\">Extra Hands &middot; Monitor Console</span>" ++
         "<span>Latest 200 tool calls &middot; Newest first &middot; UTC</span>" ++
         "</div></footer>" ++
         "<script>" ++
         "(function(){" ++
-        "var q=document.getElementById('audit-search'),btns=document.querySelectorAll('[data-filter]'),rows=document.querySelectorAll('#audit-list .log-row'),shown=document.getElementById('audit-shown'),mode='all';" ++
+        "var mode='all',q=null,btns=[],rows=[],shown=null;" ++
         "function apply(){var term=(q?q.value:'').toLowerCase(),n=0;rows.forEach(function(r){var okMode=mode==='all'||r.dataset.state===mode;var okText=!term||r.textContent.toLowerCase().indexOf(term)!==-1;var vis=okMode&&okText;r.style.display=vis?'':'none';if(vis)n++;});if(shown)shown.textContent=n;}" ++
-        "if(q){q.addEventListener('input',apply);document.addEventListener('keydown',function(ev){if(ev.key==='/'&&document.activeElement!==q&&document.activeElement.tagName!=='INPUT'){ev.preventDefault();q.focus();}else if(ev.key==='Escape'&&document.activeElement===q){q.value='';apply();q.blur();}});}" ++
-        "btns.forEach(function(b){b.addEventListener('click',function(){btns.forEach(function(x){x.classList.remove('active');});b.classList.add('active');mode=b.dataset.filter;apply();});});" ++
+        "function saveState(){try{sessionStorage.setItem('eh_audit_q',q?q.value:'');sessionStorage.setItem('eh_audit_mode',mode);sessionStorage.setItem('eh_audit_scroll',String(window.scrollY));sessionStorage.setItem('eh_audit_log_scroll',String((document.getElementById('audit-list')||{}).scrollTop||0));}catch(e){}}" ++
+        "function bind(){q=document.getElementById('audit-search');btns=document.querySelectorAll('[data-filter]');rows=document.querySelectorAll('#audit-list .log-row');shown=document.getElementById('audit-shown');" ++
+        "try{q.value=sessionStorage.getItem('eh_audit_q')||'';var sm=sessionStorage.getItem('eh_audit_mode')||'all';if(sm==='all'||sm==='err'||sm==='ok')mode=sm;var al=document.getElementById('audit-list');if(al)al.scrollTop=parseInt(sessionStorage.getItem('eh_audit_log_scroll')||'0',10)||0;}catch(e){}" ++
+        "btns.forEach(function(b){if(b.dataset.filter===mode)b.classList.add('active');else b.classList.remove('active');b.setAttribute('aria-pressed',b.dataset.filter===mode?'true':'false');});apply();" ++
+        "if(q){q.addEventListener('input',function(){apply();saveState();});}" ++
+        "btns.forEach(function(b){b.addEventListener('click',function(){btns.forEach(function(x){x.classList.remove('active');x.setAttribute('aria-pressed','false');});b.classList.add('active');b.setAttribute('aria-pressed','true');mode=b.dataset.filter;apply();saveState();});});" ++
+        "var al2=document.getElementById('audit-list');if(al2)al2.addEventListener('scroll',saveState,{passive:true});" ++
+        "}" ++
+        "document.addEventListener('keydown',function(ev){var qq=document.getElementById('audit-search');if(!qq)return;if(ev.key==='/'&&document.activeElement!==qq&&document.activeElement.tagName!=='INPUT'){ev.preventDefault();qq.focus();}else if(ev.key==='Escape'&&document.activeElement===qq){qq.value='';apply();saveState();qq.blur();}});" ++
         "var cb=document.getElementById('copy-ws'),ws=document.getElementById('ws-path');" ++
         "if(cb&&ws&&navigator.clipboard){cb.addEventListener('click',function(){navigator.clipboard.writeText(ws.textContent).then(function(){cb.textContent='Copied';setTimeout(function(){cb.textContent='Copy';},1200);});});}" ++
-        "var rf=document.getElementById('refresh-now');if(rf)rf.addEventListener('click',function(){location.reload();});" ++
-        "var rb=document.getElementById('refresh-toggle'),timer=null,key='eh_auto_refresh';" ++
-        "function setAuto(on){localStorage.setItem(key,on?'1':'0');if(rb){rb.classList.toggle('active',on);rb.innerHTML='<span class=\"dot\"></span>'+(on?'Auto 10s':'Paused');}if(timer){clearInterval(timer);timer=null;}if(on){timer=setInterval(function(){if(!document.querySelector('#audit-list details[open]')&&document.activeElement!==q){location.reload();}},10000);}}" ++
-        "if(rb){rb.addEventListener('click',function(){setAuto(localStorage.getItem(key)!=='1');});setAuto(localStorage.getItem(key)==='1');}" ++
-        "})();</script></body></html>",
+        "var rf=document.getElementById('refresh-now');if(rf)rf.addEventListener('click',function(){saveState();location.reload();});" ++
+        "bind();" ++
+        "var live=document.getElementById('live');" ++
+        "function swap(html){var openKeys=[];if(live)live.querySelectorAll('#audit-list details[open]').forEach(function(d){var s=d.querySelector('summary');if(s)openKeys.push(s.textContent);});var winY=window.scrollY,al=document.getElementById('audit-list'),logY=al?al.scrollTop:0;var act=document.activeElement,actId=act&&act.id,selStart=null,selEnd=null;try{if(actId&&act.setSelectionRange){selStart=act.selectionStart;selEnd=act.selectionEnd;}}catch(e){}if(live)live.innerHTML=html;bind();if(winY)window.scrollTo(0,winY);var al3=document.getElementById('audit-list');if(al3){al3.scrollTop=logY;al3.querySelectorAll('details').forEach(function(d){var s=d.querySelector('summary');if(s&&openKeys.indexOf(s.textContent)!==-1)d.open=true;});}if(actId){var el=document.getElementById(actId);if(el){el.focus();try{if(selStart!==null&&el.setSelectionRange)el.setSelectionRange(selStart,selEnd);}catch(e){}}}}" ++
+        "var st=document.getElementById('live-status');var es=null;" ++
+        "function setSt(ok){if(!st)return;st.innerHTML='<span class=\"dot\"></span>'+(ok?'Live':'Reconnecting…');st.classList.toggle('active',ok);}" ++
+        "if(window.EventSource&&live){es=new EventSource('/web/events');es.addEventListener('update',function(ev){try{var d=JSON.parse(ev.data);if(typeof d.html==='string')swap(d.html);}catch(e){}});es.onopen=function(){setSt(true);};es.onerror=function(){setSt(false);};}" ++
+        "window.addEventListener('beforeunload',saveState);" ++
+        "})();</script>",
     );
+    try out.appendSlice(allocator, theme_toggle_script);
+    try out.appendSlice(allocator, "</body></html>");
     return out.toOwnedSlice(allocator);
 }
 
@@ -911,7 +985,7 @@ pub const security_headers = [_]struct { name: []const u8, value: []const u8 }{
     .{ .name = "X-Content-Type-Options", .value = "nosniff" },
     .{ .name = "Referrer-Policy", .value = "no-referrer" },
     .{ .name = "Cache-Control", .value = "no-store" },
-    .{ .name = "Content-Security-Policy", .value = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" },
+    .{ .name = "Content-Security-Policy", .value = "default-src 'none'; img-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" },
 };
 
 pub const security_headers_len = 5;
@@ -919,3 +993,27 @@ pub const security_headers_len = 5;
 pub const icon_svg =
     \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#141413"/><path d="M22 44V26a3 3 0 0 1 6 0v8m0-12a3 3 0 0 1 6 0v12m0-9a3 3 0 0 1 6 0v12m0-6a3 3 0 0 1 6 0v13c0 8-6 14-14 14h-2c-8 0-14-6-14-14v-6a3 3 0 0 1 6 0" fill="none" stroke="#faf9f5" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="48" cy="14" r="4" fill="#faf9f5"/></svg>
 ;
+
+test "escape and security headers" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendHtmlEscaped(a, &out, "<script>\"'&");
+    try std.testing.expectEqualStrings("&lt;script&gt;&quot;&#39;&amp;", out.items);
+    var csp_has_img = false;
+    for (security_headers) |h| {
+        if (std.mem.eql(u8, h.name, "Content-Security-Policy") and std.mem.indexOf(u8, h.value, "img-src 'self'") != null) csp_has_img = true;
+    }
+    try std.testing.expect(csp_has_img);
+    const login = try loginPageHtml(a, "");
+    defer a.free(login);
+    try std.testing.expect(std.mem.indexOf(u8, login, "/icon.svg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, login, "id=\"theme-toggle\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, login, "eh_theme") != null);
+    try std.testing.expect(std.mem.indexOf(u8, base_css, "data-theme=\"dark\"") != null);
+    var csp_connect = false;
+    for (security_headers) |h| {
+        if (std.mem.eql(u8, h.name, "Content-Security-Policy") and std.mem.indexOf(u8, h.value, "connect-src 'self'") != null) csp_connect = true;
+    }
+    try std.testing.expect(csp_connect);
+}

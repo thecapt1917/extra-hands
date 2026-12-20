@@ -34,6 +34,7 @@ comptime {
     _ = @import("mcp/stdio.zig");
     _ = @import("mcp/downstream_config.zig");
     _ = @import("mcp/http_transport.zig");
+    _ = @import("mcp/sse_transport.zig");
     _ = @import("mcp/gateway.zig");
     _ = @import("http/oauth.zig");
     _ = @import("http/web.zig");
@@ -53,6 +54,8 @@ const help_text =
     \\  extra-hands init --connect <mode> [--port N] [--workspace PATH] [--public-url URL] [--hold-ms N]
     \\  extra-hands url                 Print MCP URL
     \\  extra-hands password            Print owner password
+    \\  extra-hands revoke [--all | --client <id> | --token <tok>]
+    \\  extra-hands rotate-password     Generate a new owner password and revoke OAuth tokens
     \\  extra-hands version             Print version
     \\  extra-hands help                Show this help
     \\
@@ -120,6 +123,19 @@ pub fn main(init: std.process.Init) !void {
         try writeStdout(io, line);
         return;
     }
+    if (std.mem.eql(u8, cmd, "revoke")) {
+        try runRevoke(arena, io, env, args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "rotate-password")) {
+        const new_tok = try auth.rotateOwnerToken(arena, io, env);
+        var provider = try loadOauthProvider(arena, io, env, "");
+        defer provider.deinit();
+        const removed = provider.revokeAllTokens();
+        const msg = try std.fmt.allocPrint(arena, "New owner password: {s}\nRevoked {d} OAuth token(s). Restart a running server (extra-hands stop && extra-hands serve) to apply.\n", .{ new_tok, removed });
+        try writeStdout(io, msg);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "stop")) {
         if (try instance.stopRecorded(arena, io, env)) |rec| {
             const msg = try std.fmt.allocPrint(arena, "Stopped extra-hands (pid={d}, url={s})\n", .{ rec.pid, rec.url });
@@ -150,6 +166,48 @@ pub fn main(init: std.process.Init) !void {
 
     std.debug.print("Unknown command: {s}\n\n{s}", .{ cmd, help_text });
     std.process.exit(2);
+}
+
+fn loadOauthProvider(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, owner_token: []const u8) !oauth_mod.Provider {
+    const dir = try config.configDir(allocator, io, env);
+    defer allocator.free(dir);
+    const oauth_path = try std.fs.path.join(allocator, &.{ dir, "oauth.json" });
+    defer allocator.free(oauth_path);
+    return oauth_mod.Provider.init(allocator, io, owner_token, null, &.{}, oauth_path);
+}
+
+fn runRevoke(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+    var mode_all = args.len == 0;
+    var client_id: ?[]const u8 = null;
+    var token: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--all")) {
+            mode_all = true;
+        } else if (std.mem.eql(u8, a, "--client") and i + 1 < args.len) {
+            i += 1;
+            client_id = args[i];
+        } else if (std.mem.eql(u8, a, "--token") and i + 1 < args.len) {
+            i += 1;
+            token = args[i];
+        } else {
+            std.debug.print("Usage: extra-hands revoke [--all | --client <client_id> | --token <token>]\n", .{});
+            std.process.exit(2);
+        }
+    }
+    var provider = try loadOauthProvider(allocator, io, env, "");
+    defer provider.deinit();
+    var removed: usize = 0;
+    if (token) |t| {
+        removed = if (provider.revokeToken(t)) 1 else 0;
+    } else if (client_id) |cid| {
+        removed = provider.revokeClientTokens(cid);
+    } else if (mode_all) {
+        removed = provider.revokeAllTokens();
+    }
+    const msg = try std.fmt.allocPrint(allocator, "Revoked {d} token(s).\n", .{removed});
+    try writeStdout(io, msg);
 }
 
 fn runDoctor(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !void {
@@ -362,6 +420,29 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
             std.debug.print("Unknown serve flag: {s}\n", .{a});
             std.process.exit(2);
         }
+    }
+
+    const lock_file = try instance.tryAcquireLock(allocator, io, env);
+    if (lock_file == null) {
+        // Another serve holds the lock; wait briefly for it to publish http.json.
+        var tries: usize = 0;
+        while (tries < 20) : (tries += 1) {
+            if (try instance.read(allocator, io, env)) |rec| {
+                if (instance.isOurs(allocator, io, rec.pid)) {
+                    const msg = try std.fmt.allocPrint(allocator, "extra-hands already running (pid={d}, url={s})\n", .{ rec.pid, rec.url });
+                    try writeStdout(io, msg);
+                    return;
+                }
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+        }
+        try writeStdout(io, "extra-hands is already starting.\n");
+        return;
+    }
+    var held_lock = lock_file.?;
+    defer {
+        held_lock.unlock(io);
+        held_lock.close(io);
     }
 
     if (try instance.findLive(allocator, io, env)) |rec| {

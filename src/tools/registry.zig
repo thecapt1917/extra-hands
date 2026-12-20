@@ -55,11 +55,11 @@ pub fn toolsListJson(allocator: std.mem.Allocator, yolo: bool, has_worker: bool,
         "{{\"name\":\"workspace_context\",\"description\":\"Return live workspace root, inlined AGENTS.md/CLAUDE.md contents (up to 16 KB each), and the up-to-date .agents/skills/*/SKILL.md index as JSON within 56 KB.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"list_skills\",\"description\":\"Return the workspace skill and convention index as JSON (no file bodies).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"list_dir\",\"description\":\"List one directory inside the workspace.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\",\"description\":\"Absolute directory path inside the workspace.\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
-        "{{\"name\":\"read_file\",\"description\":\"Read a text file (1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP image up to 5 MB.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\",\"description\":\"Absolute file path inside the workspace.\"}},\"StartLine\":{{\"type\":\"integer\"}},\"EndLine\":{{\"type\":\"integer\"}},\"ByteOffset\":{{\"type\":\"integer\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"read_file\",\"description\":\"Read a text file (1-based line numbers, max 800 lines / 46080 bytes) or inline PNG/JPEG/GIF/WebP image up to 5 MB. Mode 'head' (default) reads forward; Mode 'tail' with Lines returns the last N lines.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\",\"description\":\"Absolute file path inside the workspace.\"}},\"StartLine\":{{\"type\":\"integer\"}},\"EndLine\":{{\"type\":\"integer\"}},\"ByteOffset\":{{\"type\":\"integer\"}},\"Mode\":{{\"type\":\"string\",\"enum\":[\"head\",\"tail\"]}},\"Lines\":{{\"type\":\"integer\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"write_file\",\"description\":\"Create or overwrite a regular file inside the workspace. Existing files require Overwrite or Append.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Content\":{{\"type\":\"string\"}},\"Overwrite\":{{\"type\":\"boolean\"}},\"Append\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\",\"Content\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
-        "{{\"name\":\"edit_file\",\"description\":\"Replace exact Target text with Replacement inside an existing workspace file (unique match unless ReplaceAll is true).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Target\":{{\"type\":\"string\"}},\"Replacement\":{{\"type\":\"string\"}},\"ReplaceAll\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\",\"Target\",\"Replacement\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"edit_file\",\"description\":\"Replace exact Target text with Replacement inside an existing workspace file (unique match unless ReplaceAll is true). Pass Edits (array of {{Target, Replacement, ReplaceAll?}}) to apply multiple edits atomically.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Target\":{{\"type\":\"string\"}},\"Replacement\":{{\"type\":\"string\"}},\"ReplaceAll\":{{\"type\":\"boolean\"}},\"Edits\":{{\"type\":\"array\",\"items\":{{\"type\":\"object\",\"properties\":{{\"Target\":{{\"type\":\"string\"}},\"Replacement\":{{\"type\":\"string\"}},\"ReplaceAll\":{{\"type\":\"boolean\"}}}},\"required\":[\"Target\",\"Replacement\"]}}}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"find_by_name\",\"description\":\"Find files or directories by name glob inside the workspace (e.g. *.zig).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Pattern\":{{\"type\":\"string\"}}}},\"required\":[\"Path\",\"Pattern\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
-        "{{\"name\":\"grep_search\",\"description\":\"Search file contents inside the workspace with literal or regex matching.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"Query\":{{\"type\":\"string\"}},\"CaseInsensitive\":{{\"type\":\"boolean\"}},\"IsRegex\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\",\"Query\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"grep_search\",\"description\":\"Search file contents inside the workspace with literal or regex matching. Path accepts a string or array of paths; optional Glob filters file names (e.g. *.zig).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"oneOf\":[{{\"type\":\"string\"}},{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}]}},\"Query\":{{\"type\":\"string\"}},\"CaseInsensitive\":{{\"type\":\"boolean\"}},\"IsRegex\":{{\"type\":\"boolean\"}},\"Glob\":{{\"type\":\"string\"}}}},\"required\":[\"Path\",\"Query\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"code_outline\",\"description\":\"Deterministic structural outline (symbols and Markdown headings with line numbers) for a file or directory. MaxDepth (default 4, max 10) controls directory recursion depth; IncludePrivate (default false) reveals private symbols and indented Python class methods.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Path\":{{\"type\":\"string\"}},\"MaxDepth\":{{\"type\":\"integer\"}},\"MaxFiles\":{{\"type\":\"integer\"}},\"IncludePrivate\":{{\"type\":\"boolean\"}}}},\"required\":[\"Path\"]}},\"annotations\":{{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"run_command\",\"description\":\"Run a shell command inside the workspace (Windows uses cmd.exe; use cd or echo %cd% instead of pwd). Destructive commands require Confirm unless sandboxed or --yolo.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"CommandLine\":{{\"type\":\"string\"}},\"toolSummary\":{{\"type\":\"string\"}},\"WaitMsBeforeAsync\":{{\"type\":\"integer\"}},\"IsDaemon\":{{\"type\":\"boolean\"}},\"Confirm\":{{\"type\":\"boolean\"}}}},\"required\":[\"CommandLine\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":true}}}}," ++
         "{{\"name\":\"manage_task\",\"description\":\"List, inspect status, send input to, or kill background tasks scoped to the current session.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"send_input\",\"kill\"]}},\"TaskId\":{{\"type\":\"string\"}},\"Input\":{{\"type\":\"string\"}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
@@ -216,10 +216,21 @@ fn dispatch(
         return .{ .text = try search_mod.findByName(allocator, rt.io, allowed, pattern, rt.workspace, rt.home) };
     }
     if (std.mem.eql(u8, tool_name, "grep_search")) {
-        const raw_path = getString(obj, "Path") orelse return error.MissingPath;
         const query = getString(obj, "Query") orelse return error.MissingQuery;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
-        return .{ .text = try search_mod.grepSearch(allocator, rt.io, allowed, query, getBool(obj, "CaseInsensitive"), getBool(obj, "IsRegex"), rt.workspace, rt.home) };
+        var roots: std.ArrayList([]const u8) = .empty;
+        const pv = obj.get("Path") orelse return error.MissingPath;
+        switch (pv) {
+            .string => |s| try roots.append(allocator, try rt.ensureAllowed(allocator, s)),
+            .array => |arr| {
+                if (arr.items.len == 0) return error.MissingPath;
+                for (arr.items) |item| {
+                    if (item != .string) return error.InvalidPath;
+                    try roots.append(allocator, try rt.ensureAllowed(allocator, item.string));
+                }
+            },
+            else => return error.InvalidPath,
+        }
+        return .{ .text = try search_mod.grepSearchMulti(allocator, rt.io, roots.items, query, getBool(obj, "CaseInsensitive"), getBool(obj, "IsRegex"), getString(obj, "Glob"), rt.workspace, rt.home) };
     }
     if (std.mem.eql(u8, tool_name, "code_outline")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
@@ -233,7 +244,13 @@ fn dispatch(
     if (std.mem.eql(u8, tool_name, "read_file")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
         const allowed = try rt.ensureAllowed(allocator, raw_path);
-        const r = try files_mod.readFile(allocator, rt.io, allowed, getUsize(obj, "StartLine"), getUsize(obj, "EndLine"), getUsize(obj, "ByteOffset"));
+        const mode: files_mod.ReadMode = if (obj.get("Mode")) |mv| blk: {
+            if (mv != .string) return error.InvalidReadMode;
+            if (std.mem.eql(u8, mv.string, "head")) break :blk .head;
+            if (std.mem.eql(u8, mv.string, "tail")) break :blk .tail;
+            return error.InvalidReadMode;
+        } else .head;
+        const r = try files_mod.readFileMode(allocator, rt.io, allowed, getUsize(obj, "StartLine"), getUsize(obj, "EndLine"), getUsize(obj, "ByteOffset"), mode, getUsize(obj, "Lines"));
         return switch (r) {
             .text => |t| .{ .text = t },
             .image => |img| .{ .image_mime = img.mime, .image_data = img.data },
@@ -248,10 +265,24 @@ fn dispatch(
     }
     if (std.mem.eql(u8, tool_name, "edit_file")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
-        const target = getString(obj, "Target") orelse return error.MissingTarget;
-        const replacement = getString(obj, "Replacement") orelse return error.MissingReplacement;
         const allowed = try rt.ensureAllowed(allocator, raw_path);
         try rt.ensureClaim(session_id, allowed);
+        if (obj.get("Edits")) |ev| {
+            if (ev != .array or ev.array.items.len == 0) return error.InvalidEdits;
+            var ops: std.ArrayList(files_mod.EditOp) = .empty;
+            for (ev.array.items) |item| {
+                if (item != .object) return error.InvalidEdits;
+                const t = getString(item.object, "Target") orelse return error.MissingTarget;
+                const r = getString(item.object, "Replacement") orelse return error.MissingReplacement;
+                try ops.append(allocator, .{ .target = t, .replacement = r, .replace_all = getBool(item.object, "ReplaceAll") });
+            }
+            const msg = files_mod.editFileMulti(allocator, rt.io, allowed, ops.items) catch |err| {
+                return .{ .text = try std.fmt.allocPrint(allocator, "Error: {s}", .{@errorName(err)}), .is_error = true };
+            };
+            return .{ .text = msg };
+        }
+        const target = getString(obj, "Target") orelse return error.MissingTarget;
+        const replacement = getString(obj, "Replacement") orelse return error.MissingReplacement;
         const msg = files_mod.editFile(allocator, rt.io, allowed, target, replacement, getBool(obj, "ReplaceAll")) catch |err| {
             if (err == error.TargetNotUnique) {
                 const detail = files_mod.describeTargetMatches(allocator, rt.io, allowed, target) catch return err;

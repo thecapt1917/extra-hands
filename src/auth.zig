@@ -32,6 +32,22 @@ pub fn loadOwnerToken(allocator: std.mem.Allocator, io: Io, env: *const std.proc
     return allocator.dupe(u8, tok.string);
 }
 
+pub fn rotateOwnerToken(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
+    var bytes: [24]u8 = undefined;
+    io.random(&bytes);
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    const tok = try allocator.dupe(u8, &hex);
+    const dir = try config.configDir(allocator, io, env);
+    defer allocator.free(dir);
+    _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, config.secretDirPermissions()) catch {};
+    const path = try std.fs.path.join(allocator, &.{ dir, "auth.json" });
+    defer allocator.free(path);
+    const json = try std.fmt.allocPrint(allocator, "{{\"ownerToken\":\"{s}\"}}\n", .{tok});
+    defer allocator.free(json);
+    try config.writeSecretFile(allocator, io, path, json);
+    return tok;
+}
+
 pub fn ensureOwnerToken(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !struct { token: []const u8, created: bool } {
     if (loadOwnerToken(allocator, io, env)) |tok| {
         return .{ .token = tok, .created = false };

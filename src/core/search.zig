@@ -176,7 +176,22 @@ pub fn grepSearch(
     workspace: []const u8,
     home: []const u8,
 ) ![]const u8 {
+    return grepSearchMulti(allocator, io, &.{abs_root}, query, case_insensitive, is_regex, null, workspace, home);
+}
+
+pub fn grepSearchMulti(
+    allocator: std.mem.Allocator,
+    io: Io,
+    roots: []const []const u8,
+    query: []const u8,
+    case_insensitive: bool,
+    is_regex: bool,
+    glob_opt: ?[]const u8,
+    workspace: []const u8,
+    home: []const u8,
+) ![]const u8 {
     if (query.len == 0) return error.EmptyQuery;
+    if (roots.len == 0) return error.MissingPath;
     const compiled: ?regex_mod.Regex = if (is_regex) try regex_mod.Regex.compile(allocator, query, case_insensitive) else null;
 
     var matches: std.ArrayList([]const u8) = .empty;
@@ -185,17 +200,23 @@ pub fn grepSearch(
         matches.deinit(allocator);
     }
 
-    const st = try Io.Dir.statFile(Io.Dir.cwd(), io, abs_root, .{});
-    if (st.kind == .file) {
-        try grepFile(allocator, io, abs_root, query, case_insensitive, compiled, &matches);
-    } else if (st.kind == .directory) {
-        try walkGrep(allocator, io, abs_root, query, case_insensitive, compiled, workspace, home, 0, &matches);
-    } else {
-        return error.UnsupportedPathKind;
+    for (roots) |abs_root| {
+        if (matches.items.len >= max_grep_matches) break;
+        const st = try Io.Dir.statFile(Io.Dir.cwd(), io, abs_root, .{});
+        if (st.kind == .file) {
+            if (glob_opt) |g| {
+                if (!globMatch(g, std.fs.path.basename(abs_root))) continue;
+            }
+            try grepFile(allocator, io, abs_root, query, case_insensitive, compiled, &matches);
+        } else if (st.kind == .directory) {
+            try walkGrep(allocator, io, abs_root, query, case_insensitive, compiled, glob_opt, workspace, home, 0, &matches);
+        } else {
+            return error.UnsupportedPathKind;
+        }
     }
 
     if (matches.items.len == 0) {
-        return std.fmt.allocPrint(allocator, "No matches for {s} under {s}", .{ query, abs_root });
+        return std.fmt.allocPrint(allocator, "No matches for {s} under {s}", .{ query, roots[0] });
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -216,6 +237,7 @@ fn walkGrep(
     query: []const u8,
     case_insensitive: bool,
     compiled: ?regex_mod.Regex,
+    glob_opt: ?[]const u8,
     workspace: []const u8,
     home: []const u8,
     depth: usize,
@@ -236,9 +258,12 @@ fn walkGrep(
 
         if (entry.kind == .directory) {
             if (!shouldSkipDir(entry.name)) {
-                try walkGrep(allocator, io, full, query, case_insensitive, compiled, workspace, home, depth + 1, matches);
+                try walkGrep(allocator, io, full, query, case_insensitive, compiled, glob_opt, workspace, home, depth + 1, matches);
             }
         } else if (entry.kind == .file) {
+            if (glob_opt) |g| {
+                if (!globMatch(g, entry.name)) continue;
+            }
             try grepFile(allocator, io, full, query, case_insensitive, compiled, matches);
         }
     }

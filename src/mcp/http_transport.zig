@@ -10,6 +10,11 @@ pub const StreamableHttpTransport = struct {
     url: []const u8,
     headers: []const downstream_config.Header,
     session_id: ?[]u8 = null,
+    saw_list_changed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn takeListChanged(self: *StreamableHttpTransport) bool {
+        return self.saw_list_changed.swap(false, .acq_rel);
+    }
 
     pub fn init(allocator: std.mem.Allocator, io: Io, spec: *const downstream_config.ServerSpec) !StreamableHttpTransport {
         const u = spec.url orelse return error.InvalidUrl;
@@ -19,6 +24,7 @@ pub const StreamableHttpTransport = struct {
             .url = u,
             .headers = spec.headers,
             .session_id = null,
+            .saw_list_changed = std.atomic.Value(bool).init(false),
         };
     }
 
@@ -53,6 +59,9 @@ pub const StreamableHttpTransport = struct {
     ) !std.json.Parsed(std.json.Value) {
         var res = try self.execHttp("POST", payload, self.session_id, timeout_ms, is_initialize);
         defer res.deinit(self.allocator);
+        if (std.mem.indexOf(u8, res.body, "notifications/tools/list_changed") != null) {
+            self.saw_list_changed.store(true, .release);
+        }
 
         if (is_initialize) {
             if (res.session_id) |sid| {

@@ -494,12 +494,43 @@ pub const Provider = struct {
         return removed;
     }
 
+    /// Revokes every issued token. Returns the number removed.
+    pub fn revokeAllTokens(self: *Provider) usize {
+        self.lock();
+        defer self.unlock();
+        const removed = self.tokens.items.len;
+        for (self.tokens.items) |t| {
+            self.allocator.free(t.access_token);
+            self.allocator.free(t.refresh_token);
+            self.allocator.free(t.client_id);
+        }
+        self.tokens.clearRetainingCapacity();
+        if (removed > 0) {
+            self.saveState() catch |err| {
+                std.debug.print("oauth: warning: failed to save state to {s}: {s}\n", .{ self.state_path, @errorName(err) });
+            };
+        }
+        return removed;
+    }
+
     pub const TokenSnapshot = struct {
         client_id: []const u8,
         client_name: []const u8,
         access_expires_at: i64,
         refresh_expires_at: i64,
     };
+
+    pub fn tokensHash(self: *const Provider) u64 {
+        self.lock();
+        defer self.unlock();
+        var h = std.hash.Wyhash.init(0);
+        for (self.tokens.items) |t| {
+            h.update(t.client_id);
+            h.update(std.mem.asBytes(&t.expires_at));
+            h.update(std.mem.asBytes(&t.refresh_expires_at));
+        }
+        return h.final();
+    }
 
     /// Returns a snapshot of active tokens for the `/web/` dashboard (never exposes token values).
     pub fn snapshotTokens(self: *const Provider, allocator: std.mem.Allocator) ![]TokenSnapshot {
@@ -553,11 +584,14 @@ pub const Provider = struct {
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
             "<title>Authorize Extra Hands</title>",
         );
-        try out.appendSlice(allocator, web.font_links);
+        try out.appendSlice(allocator, web.favicon_link);
         try out.appendSlice(allocator, "<style>");
         try out.appendSlice(allocator, web.base_css);
+        try out.appendSlice(allocator, "</style>");
+        try out.appendSlice(allocator, web.theme_head_script);
         try out.appendSlice(allocator,
-            "</style></head><body>" ++
+            "</head><body>" ++
+            "<button class=\"toggle-btn theme-toggle\" id=\"theme-toggle\" type=\"button\" aria-pressed=\"false\">Dark</button>" ++
             "<main class=\"auth-wrap\"><section class=\"auth-card\">" ++
             "<span class=\"pill-ink\">OAuth 2.1</span>" ++
             "<h1>Authorize Extra Hands</h1>" ++
@@ -578,8 +612,10 @@ pub const Provider = struct {
             "<footer class=\"footer\"><div class=\"footer-inner\">" ++
             "<span class=\"label\">Extra Hands &middot; Authorization</span>" ++
             "<span>PKCE S256 required &middot; Token requests expire after 5 minutes</span>" ++
-            "</div></footer></body></html>",
+            "</div></footer>",
         );
+        try out.appendSlice(allocator, web.theme_toggle_script);
+        try out.appendSlice(allocator, "</body></html>");
         return out.toOwnedSlice(allocator);
     }
 
@@ -706,8 +742,8 @@ test "PKCE S256 and redirect allowlist" {
 
     // Verify approvalPageHtml escapes txn_id and appendUrlEncoded escapes state
     const html = try Provider.approvalPageHtml(a, "\"><script>alert(1)</script>", "");
-    try std.testing.expect(std.mem.indexOf(u8, html, "<script>") == null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "&lt;script&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<script>alert(1)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "&lt;script&gt;alert(1)&lt;/script&gt;") != null);
 
     var enc: std.ArrayList(u8) = .empty;
     try appendUrlEncoded(a, &enc, "a&evil=1 x");

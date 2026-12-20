@@ -23,6 +23,36 @@ fn currentPid() u32 {
     return @intCast(std.os.linux.getpid());
 }
 
+pub fn lockPath(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
+    const dir = try config.configDir(allocator, io, env);
+    defer allocator.free(dir);
+    return std.fs.path.join(allocator, &.{ dir, "server.lock" });
+}
+
+/// Atomically acquires an exclusive single-instance lock. Returns the held file
+/// (release with unlock+close) or null if another process holds it.
+pub fn tryAcquireLock(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !?Io.File {
+    const p = try lockPath(allocator, io, env);
+    defer allocator.free(p);
+    if (std.fs.path.dirname(p)) |dir| {
+        _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, config.secretDirPermissions()) catch {};
+    }
+    const file = Io.Dir.createFile(Io.Dir.cwd(), io, p, .{
+        .read = true,
+        .truncate = false,
+        .permissions = config.secretFilePermissions(),
+    }) catch return null;
+    const locked = file.tryLock(io, .exclusive) catch {
+        file.close(io);
+        return error.LockFailed;
+    };
+    if (!locked) {
+        file.close(io);
+        return null;
+    }
+    return file;
+}
+
 pub fn write(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, host: []const u8, port: u16, url: []const u8) !void {
     const dir = try config.configDir(allocator, io, env);
     defer allocator.free(dir);

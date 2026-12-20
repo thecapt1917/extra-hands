@@ -24,6 +24,8 @@ pub const AuditLog = struct {
     max_bytes: usize = max_audit_bytes,
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     entries: std.ArrayList(Entry) = .empty,
+    total_calls: u64 = 0,
+    total_errors: u64 = 0,
 
     pub fn lock(self: *AuditLog) void {
         while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
@@ -61,6 +63,9 @@ pub const AuditLog = struct {
 
         self.lock();
         defer self.unlock();
+
+        self.total_calls += 1;
+        if (is_error) self.total_errors += 1;
 
         if (self.entries.items.len >= max_ring_entries) {
             const old = self.entries.orderedRemove(0);
@@ -183,4 +188,17 @@ test "audit log appends and rotates at threshold" {
     const cur_bytes = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, log_path, a, .limited(4096));
     defer a.free(cur_bytes);
     try std.testing.expect(std.mem.indexOf(u8, cur_bytes, "grep_search") != null);
+}
+
+test "audit totals count past ring limit" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var log = AuditLog.init(a, io, null);
+    defer log.deinit();
+    for (0..max_ring_entries + 5) |i| {
+        log.record("s", "t", "{}", "out", i % 2 == 0);
+    }
+    try std.testing.expectEqual(max_ring_entries, log.entries.items.len);
+    try std.testing.expectEqual(@as(u64, max_ring_entries + 5), log.total_calls);
+    try std.testing.expectEqual(@as(u64, (max_ring_entries + 5 + 1) / 2), log.total_errors);
 }
