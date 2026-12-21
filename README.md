@@ -1,13 +1,12 @@
 # Extra Hands (Zig 0.17.1)
 
-Pure-Zig rewrite of **Extra Hands** (`./gemini-hands-go/`, v`0.1.13`). The **Code Mode** interpreter is written in Zig (`src/codemode/`) and shipped inside the single `extra-hands` binary; `execute` spawns `extra-hands __extra-hands-code-worker` as an isolated child process speaking NDJSON over `stdin`/`stdout`. The Go worker (`worker/`) is kept only as a frozen reference implementation. The only external Zig dependency is `muhammad-fiaz/regex.zig` (0.0.2), used by both `grep_search` and the Code Mode `re` module.
+Pure-Zig rewrite of **Extra Hands** (`./gemini-hands-go/`, v`0.1.13`). The **Code Mode** interpreter is written in Zig (`src/codemode/`) and shipped inside the single `extra-hands` binary; `execute` spawns `extra-hands __extra-hands-code-worker` as an isolated child process speaking NDJSON over `stdin`/`stdout`. The only external Zig dependency is `muhammad-fiaz/regex.zig` (0.0.2), used by both `grep_search` and the Code Mode `re` module.
 
 ## Binary Size Comparison (Windows x86_64)
 
 | Artifact | Size | Notes |
 |---|---:|---|
-| `bin/extra-hands.exe` (Zig `ReleaseSmall`) | **1.68 MB** | Single binary: MCP (`stdio` + HTTP), 14 native tools, Code Mode worker, OAuth 2.1, `/web/` console |
-| `bin/extra-hands-worker.exe` (Go `CGO_ENABLED=0`) | **3.50 MB** | Frozen Go reference sidecar (not used by `extra-hands`) |
+| `bin/extra-hands.exe` (Zig `ReleaseSmall`) | **1.70 MB** | Single binary: MCP (`stdio` + HTTP), 14 native tools, Code Mode worker, OAuth 2.1, `/web/` console |
 | Reference `gemini-hands-go/bin/extra-hands.exe` | **16.90 MB** | Original Go single binary |
 
 `execute` always uses the built-in Zig Code Mode worker: `extra-hands __extra-hands-code-worker` (same process boundary, NDJSON over stdio).
