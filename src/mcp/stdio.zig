@@ -74,6 +74,7 @@ fn stringifyArgsCompact(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u
 }
 
 pub fn serve(base_allocator: std.mem.Allocator, io: Io, rt: *runtime_mod.Runtime, svc: registry.Services) !void {
+    rt.services = svc;
     var stdout_buf: [16 * 1024]u8 = undefined;
     var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
 

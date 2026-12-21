@@ -67,22 +67,20 @@ pub const Provider = struct {
     static_bearer: ?[]const u8,
     extra_redirects: []const []const u8,
     state_path: []const u8,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     clients: std.ArrayList(Client) = .empty,
     pending: std.ArrayList(PendingAuth) = .empty,
     codes: std.ArrayList(AuthCode) = .empty,
     tokens: std.ArrayList(Token) = .empty,
 
     fn lock(self: *const Provider) void {
-        const mut_flag: *std.atomic.Value(bool) = @constCast(&self.locked);
-        while (mut_flag.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        const mut: *std.Io.Mutex = @constCast(&self.mutex);
+        mut.lockUncancelable(self.io);
     }
 
     fn unlock(self: *const Provider) void {
-        const mut_flag: *std.atomic.Value(bool) = @constCast(&self.locked);
-        mut_flag.store(false, .release);
+        const mut: *std.Io.Mutex = @constCast(&self.mutex);
+        mut.unlock(self.io);
     }
 
     fn pruneLocked(self: *Provider, now: i64) void {
@@ -243,6 +241,15 @@ pub const Provider = struct {
             try redirects.append(self.allocator, try self.allocator.dupe(u8, item.string));
         }
 
+        while (self.clients.items.len >= 64) {
+            const old = self.clients.orderedRemove(0);
+            self.allocator.free(old.client_id);
+            self.allocator.free(old.client_secret);
+            self.allocator.free(old.client_name);
+            self.allocator.free(old.token_endpoint_auth_method);
+            for (old.redirect_uris) |ru| self.allocator.free(ru);
+            if (old.redirect_uris.len > 0) self.allocator.free(old.redirect_uris);
+        }
         const client_id = try self.randHex(16);
         const client_secret = if (!std.mem.eql(u8, auth_method, "none")) try self.randHex(24) else "";
         const client_name = if (obj.get("client_name")) |v| (if (v == .string) try self.allocator.dupe(u8, v.string) else "") else "";
@@ -300,6 +307,15 @@ pub const Provider = struct {
         if (!matched or !self.redirectAllowed(redirect_uri)) return error.InvalidRedirectUri;
         if (!std.mem.eql(u8, method, "S256") or challenge.len == 0) return error.PkceS256Required;
 
+        while (self.pending.items.len >= 64) {
+            const old = self.pending.orderedRemove(0);
+            self.allocator.free(old.txn_id);
+            self.allocator.free(old.client_id);
+            self.allocator.free(old.redirect_uri);
+            self.allocator.free(old.code_challenge);
+            self.allocator.free(old.state);
+            self.allocator.free(old.resource);
+        }
         const txn_id = try self.randHex(12);
         try self.pending.append(self.allocator, .{
             .txn_id = txn_id,

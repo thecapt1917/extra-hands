@@ -70,6 +70,7 @@ const ExecJob = struct {
     session_id: []const u8,
     code: []const u8,
     worker_path: []const u8,
+    worker_arg: ?[]const u8,
     invoke: InvokeFn,
     active: *ActiveExec,
 
@@ -82,6 +83,7 @@ const ExecJob = struct {
             a.free(self.session_id);
             a.free(self.code);
             a.free(self.worker_path);
+            if (self.worker_arg) |arg| a.free(arg);
             a.destroy(self);
         }
         var arena_state = std.heap.ArenaAllocator.init(a);
@@ -128,17 +130,15 @@ const StderrCapture = struct {
     io: Io,
     file: Io.File,
     allocator: std.mem.Allocator,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     buf: std.ArrayList(u8) = .empty,
 
     fn lock(self: *StderrCapture) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *StderrCapture) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn drain(self: *StderrCapture) void {
@@ -202,18 +202,16 @@ const WorkerWatchdog = struct {
 const CallShared = struct {
     io: Io,
     writer: *Io.File.Writer,
-    write_locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    write_mutex: std.Io.Mutex = .init,
     in_flight: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     tool_errors: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     fn lockWrite(self: *CallShared) void {
-        while (self.write_locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.write_mutex.lockUncancelable(self.io);
     }
 
     fn unlockWrite(self: *CallShared) void {
-        self.write_locked.store(false, .release);
+        self.write_mutex.unlock(self.io);
     }
 
     fn writeLine(self: *CallShared, bytes: []const u8) void {
@@ -273,33 +271,34 @@ pub const Manager = struct {
     allocator: std.mem.Allocator,
     io: Io,
     worker_path: ?[]const u8,
+    worker_arg: ?[]const u8 = null,
     timeout_seconds: u32 = max_seconds,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     seq: u64 = 0,
     active: std.ArrayList(*ActiveExec) = .empty,
     records: std.ArrayList(ExecRecord) = .empty,
 
     fn lock(self: *Manager) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *Manager) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     pub fn init(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) Manager {
-        const found = findWorker(allocator, io, env) catch null;
+        const found = findWorker(allocator, io, env) catch WorkerSpec{};
         return .{
             .allocator = allocator,
             .io = io,
-            .worker_path = found,
+            .worker_path = found.path,
+            .worker_arg = found.arg,
         };
     }
 
     pub fn deinit(self: *Manager) void {
         if (self.worker_path) |p| self.allocator.free(p);
+        if (self.worker_arg) |a| self.allocator.free(a);
         self.lock();
         for (self.active.items) |act| {
             if (act.child) |*c| {
@@ -327,22 +326,18 @@ pub const Manager = struct {
         return self.worker_path != null;
     }
 
-    fn findWorker(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !?[]const u8 {
-        if (config.getEnvAny(env, &.{ "EXTRA_HANDS_WORKER", "GEMINI_HANDS_WORKER" })) |override| {
-            const st = Io.Dir.statFile(Io.Dir.cwd(), io, override, .{}) catch return null;
-            if (st.kind == .file) return try allocator.dupe(u8, override);
+    const WorkerSpec = struct { path: ?[]const u8 = null, arg: ?[]const u8 = null };
+
+    fn findWorker(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) !WorkerSpec {
+        _ = env;
+        // Built-in worker: re-exec this binary with the internal worker subcommand.
+        const self_path = std.process.executablePathAlloc(io, allocator) catch null;
+        if (self_path) |sp| {
+            const path = try allocator.dupe(u8, sp);
+            allocator.free(sp);
+            return .{ .path = path, .arg = try allocator.dupe(u8, "__extra-hands-code-worker") };
         }
-        const exe_dir = try std.process.executableDirPathAlloc(io, allocator);
-        defer allocator.free(exe_dir);
-        const name = if (builtin.os.tag == .windows) "extra-hands-worker.exe" else "extra-hands-worker";
-        const sibling = try std.fs.path.join(allocator, &.{ exe_dir, name });
-        const st = Io.Dir.statFile(Io.Dir.cwd(), io, sibling, .{}) catch {
-            allocator.free(sibling);
-            return null;
-        };
-        if (st.kind == .file) return sibling;
-        allocator.free(sibling);
-        return null;
+        return .{};
     }
 
     fn storeRecord(self: *Manager, scope: []const u8, id: []const u8, status: []const u8, result_json: []const u8, err_text: []const u8, response_json: []const u8) !void {
@@ -377,6 +372,7 @@ pub const Manager = struct {
         invoke: InvokeFn,
     ) ![]const u8 {
         const wpath = self.worker_path orelse return error.WorkerNotAvailable;
+        const warg = self.worker_arg;
         self.lock();
         if (self.active.items.len >= max_running) {
             self.unlock();
@@ -406,6 +402,7 @@ pub const Manager = struct {
             .session_id = try self.allocator.dupe(u8, session_id),
             .code = try self.allocator.dupe(u8, code),
             .worker_path = try self.allocator.dupe(u8, wpath),
+            .worker_arg = if (warg) |wa| try self.allocator.dupe(u8, wa) else null,
             .invoke = invoke,
             .active = active,
         };
@@ -413,6 +410,7 @@ pub const Manager = struct {
             self.allocator.free(job.session_id);
             self.allocator.free(job.code);
             self.allocator.free(job.worker_path);
+            if (job.worker_arg) |arg| self.allocator.free(arg);
             self.allocator.destroy(job);
         }
 
@@ -467,10 +465,12 @@ pub const Manager = struct {
         const session_id = job.session_id;
         const code = job.code;
         const wpath = job.worker_path;
+        const warg = job.worker_arg;
         const invoke = job.invoke;
+        const argv: []const []const u8 = if (warg) |a| &.{ wpath, a } else &.{wpath};
 
         var child = try std.process.spawn(self.io, .{
-            .argv = &.{wpath},
+            .argv = argv,
             .cwd = .{ .path = rt.workspace },
             .stdin = .pipe,
             .stdout = .pipe,
@@ -891,54 +891,5 @@ fn hasConfirmTrue(args_val: ?std.json.Value) bool {
     return c == .bool and c.bool;
 }
 
-fn readLine(reader: *Io.Reader, allocator: std.mem.Allocator, out: *std.ArrayList(u8), limit: usize) !bool {
-    while (out.items.len < limit) {
-        const b = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => return out.items.len > 0,
-            else => return err,
-        };
-        if (b == '\n') return true;
-        try out.append(allocator, b);
-    }
-    return error.LineTooLong;
-}
-
-fn appendValueJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
-    switch (v) {
-        .null => try out.appendSlice(allocator, "null"),
-        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |n| {
-            const s = try std.fmt.allocPrint(allocator, "{d}", .{n});
-            defer allocator.free(s);
-            try out.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            const s = try std.fmt.allocPrint(allocator, "{d}", .{f});
-            defer allocator.free(s);
-            try out.appendSlice(allocator, s);
-        },
-        .number_string => |ns| try out.appendSlice(allocator, ns),
-        .string => |s| try config.appendJsonString(allocator, out, s),
-        .array => |arr| {
-            try out.append(allocator, '[');
-            for (arr.items, 0..) |item, i| {
-                if (i > 0) try out.append(allocator, ',');
-                try appendValueJson(allocator, out, item);
-            }
-            try out.append(allocator, ']');
-        },
-        .object => |obj| {
-            try out.append(allocator, '{');
-            var first = true;
-            var it = obj.iterator();
-            while (it.next()) |kv| {
-                if (!first) try out.append(allocator, ',');
-                first = false;
-                try config.appendJsonString(allocator, out, kv.key_ptr.*);
-                try out.append(allocator, ':');
-                try appendValueJson(allocator, out, kv.value_ptr.*);
-            }
-            try out.append(allocator, '}');
-        },
-    }
-}
+const readLine = config.readLine;
+const appendValueJson = config.appendJsonValue;

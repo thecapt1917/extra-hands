@@ -10,6 +10,7 @@ const auth = @import("../auth.zig");
 const max_sessions: usize = 64;
 const session_ttl_seconds: i64 = 12 * 60 * 60;
 const max_failures: usize = 10;
+const max_global_failures: usize = 50;
 const failure_window_seconds: i64 = 60;
 const max_tracked_keys: usize = 256;
 const max_live_streams: usize = 32;
@@ -33,7 +34,7 @@ const Failure = struct {
 pub const LoginThrottle = struct {
     allocator: std.mem.Allocator,
     io: Io,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     failures: std.ArrayList(Failure) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, io: Io) LoginThrottle {
@@ -46,13 +47,11 @@ pub const LoginThrottle = struct {
     }
 
     fn lock(self: *LoginThrottle) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *LoginThrottle) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn nowSec(self: *LoginThrottle) i64 {
@@ -85,21 +84,24 @@ pub const LoginThrottle = struct {
         self.lock();
         defer self.unlock();
         self.pruneLocked(key);
-        return self.countLocked(key) >= max_failures;
+        return self.countLocked(key) >= max_failures or self.countLocked("") >= max_global_failures;
     }
 
     pub fn fail(self: *LoginThrottle, key: []const u8) void {
         self.lock();
         defer self.unlock();
         self.pruneLocked(key);
-        // Track bounded number of distinct keys.
+        // Bounded storage: count distinct keys properly and drop the oldest entry when full.
         var distinct: usize = 0;
-        for (self.failures.items) |f| {
-            if (std.mem.eql(u8, f.key, key)) {
-                distinct = 0;
-                break;
+        for (self.failures.items, 0..) |f, i| {
+            var seen = false;
+            for (self.failures.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.key, f.key)) {
+                    seen = true;
+                    break;
+                }
             }
-            distinct += 1;
+            if (!seen) distinct += 1;
         }
         if (distinct >= max_tracked_keys) {
             if (self.failures.items.len > 0) {
@@ -107,18 +109,25 @@ pub const LoginThrottle = struct {
                 self.allocator.free(old.key);
             }
         }
-        const key_copy = self.allocator.dupe(u8, key) catch return;
-        self.failures.append(self.allocator, .{ .key = key_copy, .at = self.nowSec() }) catch {
-            self.allocator.free(key_copy);
-        };
+        const now = self.nowSec();
+        for ([_][]const u8{ key, "" }) |k| {
+            const key_copy = self.allocator.dupe(u8, k) catch continue;
+            self.failures.append(self.allocator, .{ .key = key_copy, .at = now }) catch {
+                self.allocator.free(key_copy);
+            };
+        }
     }
 
     pub fn clear(self: *LoginThrottle, key: []const u8) void {
         self.lock();
         defer self.unlock();
         var i: usize = 0;
+        var dropped_global = false;
         while (i < self.failures.items.len) {
-            if (std.mem.eql(u8, self.failures.items[i].key, key)) {
+            const item_key = self.failures.items[i].key;
+            const is_global = item_key.len == 0;
+            if ((key.len > 0 and std.mem.eql(u8, item_key, key)) or (is_global and !dropped_global)) {
+                if (is_global) dropped_global = true;
                 const old = self.failures.orderedRemove(i);
                 self.allocator.free(old.key);
             } else {
@@ -131,7 +140,7 @@ pub const LoginThrottle = struct {
 pub const SessionStore = struct {
     allocator: std.mem.Allocator,
     io: Io,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     sessions: std.ArrayList(Session) = .empty,
     live_streams: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
@@ -148,13 +157,11 @@ pub const SessionStore = struct {
     }
 
     fn lock(self: *SessionStore) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *SessionStore) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn nowSec(self: *SessionStore) i64 {
@@ -223,17 +230,6 @@ pub const SessionStore = struct {
         return null;
     }
 
-    pub fn isValidHeader(self: *SessionStore, cookie_header: ?[]const u8) bool {
-        const sid = extractSessionCookie(cookie_header) orelse return false;
-        self.lock();
-        defer self.unlock();
-        self.pruneLocked();
-        for (self.sessions.items) |s| {
-            if (auth.match(sid, s.id)) return true;
-        }
-        return false;
-    }
-
     pub fn deleteHeader(self: *SessionStore, cookie_header: ?[]const u8) void {
         const sid = extractSessionCookie(cookie_header) orelse return;
         self.lock();
@@ -249,10 +245,11 @@ pub const SessionStore = struct {
     }
 
     pub fn acquireLive(self: *SessionStore) bool {
-        const cur = self.live_streams.load(.acquire);
-        if (cur >= max_live_streams) return false;
-        _ = self.live_streams.fetchAdd(1, .acq_rel);
-        return true;
+        while (true) {
+            const cur = self.live_streams.load(.acquire);
+            if (cur >= max_live_streams) return false;
+            if (self.live_streams.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic) == null) return true;
+        }
     }
 
     pub fn releaseLive(self: *SessionStore) void {

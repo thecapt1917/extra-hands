@@ -33,33 +33,45 @@ const web_security_headers: [web_mod.security_headers_len]Header = blk: {
     break :blk hdrs;
 };
 
-fn isLoopbackAddr(addr: net.IpAddress) bool {
-    return switch (addr) {
-        .ip4 => |a| a.bytes[0] == 127,
-        .ip6 => |a| blk: {
-            if (net.Ip4Address.fromIp6(a)) |v4| break :blk v4.bytes[0] == 127;
-            break :blk std.mem.eql(u8, a.bytes[0..15], &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) and a.bytes[15] == 1;
-        },
-    };
-}
 
 fn webClientKey(allocator: std.mem.Allocator, req: Request, peer: net.IpAddress) []const u8 {
-    const peer_text = formatIpOnly(allocator, peer) catch return "local";
-    if (isLoopbackAddr(peer)) {
-        if (req.header("cf-connecting-ip")) |cf| {
-            const t = std.mem.trim(u8, cf, " \t");
-            if (t.len > 0) return t;
-        }
-        if (req.header("x-forwarded-for")) |fwd| {
-            const t = std.mem.trim(u8, fwd, " \t");
-            if (t.len > 0) {
-                if (std.mem.lastIndexOfScalar(u8, t, ',')) |i| return std.mem.trim(u8, t[i + 1 ..], " \t");
-                return t;
-            }
-        }
-    }
-    return peer_text;
+    _ = req;
+    return formatIpOnly(allocator, peer) catch "local";
 }
+
+/// True when a browser `Origin` header does not match the Host header, the
+/// configured public base URL, or a localhost page on the same authority.
+fn foreignOrigin(req: Request, public_base_url: ?[]const u8) bool {
+    const origin = req.header("origin") orelse return false;
+    if (origin.len == 0 or std.mem.eql(u8, origin, "null")) return true;
+    const uri = std.Uri.parse(origin) catch return true;
+    const ohost_comp = uri.host orelse return true;
+    const ohost = switch (ohost_comp) {
+        .raw => |r| r,
+        .percent_encoded => |pe| pe,
+    };
+    if (public_base_url) |base| {
+        const buri = std.Uri.parse(base) catch return true;
+        const bhost_comp = buri.host orelse return true;
+        const bhost = switch (bhost_comp) {
+            .raw => |r| r,
+            .percent_encoded => |pe| pe,
+        };
+        if (std.ascii.eqlIgnoreCase(ohost, bhost)) return false;
+    }
+    const host = req.header("host") orelse return true;
+    const authority = origin_authority(origin) orelse return true;
+    if (std.ascii.eqlIgnoreCase(authority, host)) return false;
+    return true;
+}
+
+fn origin_authority(origin: []const u8) ?[]const u8 {
+    const scheme_end = std.mem.indexOf(u8, origin, "://") orelse return null;
+    const rest = origin[scheme_end + 3 ..];
+    const slash = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    return rest[0..slash];
+}
+
 
 fn webCsrfOk(allocator: std.mem.Allocator, sessions: *web_mod.SessionStore, req: Request) !bool {
     if (req.body.len > max_web_form_bytes) return false;
@@ -267,11 +279,7 @@ fn readRequest(allocator: std.mem.Allocator, reader: *Io.Reader) !?Request {
     var body: []u8 = &.{};
     if (content_length > 0) {
         body = try allocator.alloc(u8, content_length);
-        var read: usize = 0;
-        while (read < content_length) {
-            body[read] = reader.takeByte() catch return error.UnexpectedEndOfStream;
-            read += 1;
-        }
+        reader.readSliceAll(body) catch return error.UnexpectedEndOfStream;
     }
 
     return .{
@@ -441,6 +449,8 @@ fn handleMcpObject(
     return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}", .{id_buf.items});
 }
 
+const max_connections: usize = 128;
+
 const ConnCtx = struct {
     stream: net.Stream,
     io: Io,
@@ -451,6 +461,7 @@ const ConnCtx = struct {
     throttle: *web_mod.LoginThrottle,
     require_oauth: bool,
     issuer: []const u8,
+    conns: *std.atomic.Value(usize),
 };
 
 fn webFingerprint(rt: *runtime_mod.Runtime, svc: registry.Services, oauth: *oauth_mod.Provider) u64 {
@@ -571,6 +582,7 @@ fn handleWebEvents(
 }
 
 fn handleConn(ctx: *ConnCtx) void {
+    defer _ = ctx.conns.fetchSub(1, .acq_rel);
     defer std.heap.smp_allocator.destroy(ctx);
     defer ctx.stream.close(ctx.io);
 
@@ -639,6 +651,7 @@ pub fn serve(
     http_svc.local_mcp = local_mcp_url;
     http_svc.public_mcp = public_mcp_url;
 
+    rt.services = http_svc;
     if (rt.cfg.connect != .local and !rt.yolo) {
         const approval_url = try std.fmt.allocPrint(base_allocator, "{s}/web/", .{issuer});
         defer base_allocator.free(approval_url);
@@ -663,9 +676,16 @@ pub fn serve(
     std.debug.print("Owner password: {s}\n", .{oauth.owner_token});
     std.debug.print("Audit console:  {s}/web/\n", .{issuer});
 
+    var conns = std.atomic.Value(usize).init(0);
     while (true) {
         const stream = server.accept(io) catch continue;
+        if (conns.load(.acquire) >= max_connections) {
+            stream.close(io);
+            continue;
+        }
+        _ = conns.fetchAdd(1, .acq_rel);
         const ctx = std.heap.smp_allocator.create(ConnCtx) catch {
+            _ = conns.fetchSub(1, .acq_rel);
             stream.close(io);
             continue;
         };
@@ -679,6 +699,7 @@ pub fn serve(
             .throttle = &throttle,
             .require_oauth = require_oauth,
             .issuer = issuer,
+            .conns = &conns,
         };
         const t = std.Thread.spawn(.{}, handleConn, .{ctx}) catch {
             // Fallback inline if thread spawn fails under extreme load.
@@ -702,8 +723,12 @@ fn handleRequest(
     peer: net.IpAddress,
     writer: *Io.Writer,
 ) !void {
+    if (foreignOrigin(req, rt.cfg.public_base_url)) {
+        try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &.{}, "Forbidden origin", false);
+        return;
+    }
     if (std.mem.eql(u8, req.method, "OPTIONS")) {
-        try sendResponse(allocator, writer, req, 204, "No Content", "text/plain", &.{}, "", true);
+        try sendResponse(allocator, writer, req, 204, "No Content", "text/plain", &.{}, "", require_oauth);
         return;
     }
 
@@ -731,14 +756,14 @@ fn handleRequest(
         std.mem.eql(u8, req.path, "/.well-known/openid-configuration"))
     {
         const meta = try oauth.metadataJson(allocator, issuer);
-        try sendResponse(allocator, writer, req, 200, "OK", "application/json", &.{}, meta, true);
+        try sendResponse(allocator, writer, req, 200, "OK", "application/json", &.{}, meta, require_oauth);
         return;
     }
     if (std.mem.eql(u8, req.path, "/.well-known/oauth-protected-resource") or
         std.mem.eql(u8, req.path, "/.well-known/oauth-protected-resource/mcp"))
     {
         const pr = try oauth_mod.Provider.protectedResourceJson(allocator, issuer);
-        try sendResponse(allocator, writer, req, 200, "OK", "application/json", &.{}, pr, true);
+        try sendResponse(allocator, writer, req, 200, "OK", "application/json", &.{}, pr, require_oauth);
         return;
     }
 
@@ -772,13 +797,20 @@ fn handleRequest(
             return;
         }
         if (std.mem.eql(u8, req.method, "POST")) {
+            const client_key = webClientKey(allocator, req, peer);
+            if (throttle.throttled(client_key)) {
+                try sendResponse(allocator, writer, req, 429, "Too Many Requests", "text/plain", &.{}, "Too many attempts", false);
+                return;
+            }
             const txn = (try formGet(allocator, req.body, "txn")) orelse "";
             const pw = (try formGet(allocator, req.body, "password")) orelse "";
             const redirect = oauth.approve(allocator, txn, pw) catch {
+                throttle.fail(client_key);
                 const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "Invalid owner password.");
                 try sendResponse(allocator, writer, req, 403, "Forbidden", "text/html; charset=utf-8", &web_security_headers, html, false);
                 return;
             };
+            throttle.clear(client_key);
             try sendResponse(allocator, writer, req, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = redirect }}, "", false);
             return;
         }
@@ -952,16 +984,14 @@ fn handleRequest(
             return;
         }
         const mcp_sid = req.header("mcp-session-id");
-        var scope: []const u8 = if (mcp_sid) |s| (if (s.len > 0) s else "http-local") else "http-local";
+        const header_sid: []const u8 = if (mcp_sid) |s| (if (s.len > 0) s else "http-local") else "http-local";
+        var scope: []const u8 = header_sid;
         if (require_oauth or oauth.static_bearer != null) {
             const auth_hdr = req.header("authorization") orelse "";
             const is_bearer = std.ascii.startsWithIgnoreCase(auth_hdr, "Bearer ");
             const token = if (is_bearer) std.mem.trim(u8, auth_hdr[7..], " \t") else "";
             if (try oauth.validateBearer(allocator, token)) |owner| {
-                scope = if (mcp_sid) |s|
-                    (if (s.len > 0) try std.fmt.allocPrint(allocator, "{s}:{s}", .{ owner, s }) else owner)
-                else
-                    owner;
+                scope = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ owner, header_sid });
             } else if (require_oauth) {
                 const www = try std.fmt.allocPrint(allocator, "Bearer error=\"invalid_token\", resource_metadata=\"{s}/.well-known/oauth-protected-resource\"", .{issuer});
                 try sendResponse(allocator, writer, req, 401, "Unauthorized", "application/json", &.{.{ .name = "WWW-Authenticate", .value = www }}, "{\"error\":\"unauthorized\"}", true);
@@ -971,14 +1001,21 @@ fn handleRequest(
         if (std.mem.eql(u8, req.method, "GET")) {
             const accept = req.header("accept") orelse "";
             if (std.mem.indexOf(u8, accept, "text/event-stream") == null) {
-                try sendResponse(allocator, writer, req, 406, "Not Acceptable", "application/json", &.{}, "{\"error\":\"text_event_stream_required\"}", true);
+                try sendResponse(allocator, writer, req, 406, "Not Acceptable", "application/json", &.{}, "{\"error\":\"text_event_stream_required\"}", require_oauth);
                 return;
             }
-            try writer.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\n\r\n");
+            if (!sessions.acquireLive()) {
+                try sendResponse(allocator, writer, req, 503, "Service Unavailable", "text/plain", &.{}, "Too many live streams", false);
+                return;
+            }
+            defer sessions.releaseLive();
+            try writer.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n");
             try writer.flush();
             var last_rev: u64 = if (svc.gateway) |gw| gw.revision() else 0;
-            while (true) {
+            var idle_ms: u64 = 0;
+            while (idle_ms < 10 * 60 * 1000) {
                 rt.io.sleep(Io.Duration.fromMilliseconds(15_000), .awake) catch break;
+                idle_ms += 15_000;
                 const now_rev: u64 = if (svc.gateway) |gw| gw.revision() else 0;
                 if (now_rev != last_rev) {
                     last_rev = now_rev;
@@ -993,17 +1030,17 @@ fn handleRequest(
         if (std.mem.eql(u8, req.method, "POST")) {
             const resp = try handleMcpJsonRpc(allocator, rt, svc, scope, req.body);
             if (resp.len == 0) {
-                try sendResponse(allocator, writer, req, 202, "Accepted", "application/json", &.{}, "", true);
+                try sendResponse(allocator, writer, req, 202, "Accepted", "application/json", &.{}, "", require_oauth);
             } else {
-                try sendResponse(allocator, writer, req, 200, "OK", "application/json", &.{.{ .name = "Mcp-Session-Id", .value = scope }}, resp, true);
+                try sendResponse(allocator, writer, req, 200, "OK", "application/json", &.{.{ .name = "Mcp-Session-Id", .value = header_sid }}, resp, require_oauth);
             }
             return;
         }
         if (std.mem.eql(u8, req.method, "DELETE")) {
-            try sendResponse(allocator, writer, req, 200, "OK", "text/plain", &.{}, "", true);
+            try sendResponse(allocator, writer, req, 200, "OK", "text/plain", &.{}, "", require_oauth);
             return;
         }
-        try sendResponse(allocator, writer, req, 405, "Method Not Allowed", "text/plain", &.{}, "Method Not Allowed", true);
+        try sendResponse(allocator, writer, req, 405, "Method Not Allowed", "text/plain", &.{}, "Method Not Allowed", require_oauth);
         return;
     }
 

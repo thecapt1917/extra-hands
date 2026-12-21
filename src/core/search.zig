@@ -1,7 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const path_mod = @import("path.zig");
-const regex_mod = @import("regex.zig");
+const regex_mod = @import("regex");
 
 const max_grep_file_bytes: usize = 2 * 1024 * 1024;
 const max_grep_matches: usize = 500;
@@ -139,19 +139,23 @@ fn walkFind(
         const full = try std.fs.path.join(allocator, &.{ abs_dir, entry.name });
         defer allocator.free(full);
 
-        // Enforce workspace & sensitive checks on every entry.
-        const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
-        defer allocator.free(allowed);
-
-        if (globMatch(pattern, entry.name)) {
-            const label = if (entry.kind == .directory)
-                try std.fmt.allocPrint(allocator, "{s}/", .{full})
-            else
-                try allocator.dupe(u8, full);
-            try matches.append(allocator, label);
+        // Directories and symlinks are realpath-checked; plain entries under an
+        // already-allowed directory only need the lexical check.
+        if (entry.kind == .directory or entry.kind == .sym_link) {
+            const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
+            defer allocator.free(allowed);
+            if (globMatch(pattern, entry.name)) {
+                const label = try std.fmt.allocPrint(allocator, "{s}/", .{allowed});
+                try matches.append(allocator, label);
+            }
+            if (entry.kind == .directory and !shouldSkipDir(entry.name)) {
+                try walkFind(allocator, io, allowed, pattern, workspace, home, depth + 1, matches);
+            }
+            continue;
         }
-        if (entry.kind == .directory and !shouldSkipDir(entry.name)) {
-            try walkFind(allocator, io, full, pattern, workspace, home, depth + 1, matches);
+        if (!(try path_mod.within(allocator, full, workspace)) or try path_mod.isSensitive(allocator, full, home)) continue;
+        if (globMatch(pattern, entry.name)) {
+            try matches.append(allocator, try allocator.dupe(u8, full));
         }
     }
 }
@@ -192,7 +196,9 @@ pub fn grepSearchMulti(
 ) ![]const u8 {
     if (query.len == 0) return error.EmptyQuery;
     if (roots.len == 0) return error.MissingPath;
-    const compiled: ?regex_mod.Regex = if (is_regex) try regex_mod.Regex.compile(allocator, query, case_insensitive) else null;
+    var compiled_opt: ?regex_mod.Regex = if (is_regex) regex_mod.compile(allocator, query, .{ .caseInsensitive = case_insensitive, .ascii = true }) catch return error.InvalidPattern else null;
+    defer if (compiled_opt) |*re| re.deinit();
+    const compiled: ?*regex_mod.Regex = if (compiled_opt) |*re| re else null;
 
     var matches: std.ArrayList([]const u8) = .empty;
     defer {
@@ -236,7 +242,7 @@ fn walkGrep(
     abs_dir: []const u8,
     query: []const u8,
     case_insensitive: bool,
-    compiled: ?regex_mod.Regex,
+    compiled: ?*regex_mod.Regex,
     glob_opt: ?[]const u8,
     workspace: []const u8,
     home: []const u8,
@@ -253,14 +259,14 @@ fn walkGrep(
         const full = try std.fs.path.join(allocator, &.{ abs_dir, entry.name });
         defer allocator.free(full);
 
-        const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
-        defer allocator.free(allowed);
-
         if (entry.kind == .directory) {
+            const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
+            defer allocator.free(allowed);
             if (!shouldSkipDir(entry.name)) {
-                try walkGrep(allocator, io, full, query, case_insensitive, compiled, glob_opt, workspace, home, depth + 1, matches);
+                try walkGrep(allocator, io, allowed, query, case_insensitive, compiled, glob_opt, workspace, home, depth + 1, matches);
             }
         } else if (entry.kind == .file) {
+            if (!(try path_mod.within(allocator, full, workspace)) or try path_mod.isSensitive(allocator, full, home)) continue;
             if (glob_opt) |g| {
                 if (!globMatch(g, entry.name)) continue;
             }
@@ -275,7 +281,7 @@ fn grepFile(
     abs_path: []const u8,
     query: []const u8,
     case_insensitive: bool,
-    compiled: ?regex_mod.Regex,
+    compiled: ?*regex_mod.Regex,
     matches: *std.ArrayList([]const u8),
 ) !void {
     const st = Io.Dir.statFile(Io.Dir.cwd(), io, abs_path, .{}) catch return;
@@ -291,7 +297,7 @@ fn grepFile(
         if (matches.items.len >= max_grep_matches) break;
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         const hit = if (compiled) |re|
-            try re.isMatch(line)
+            re.isMatch(line, .{})
         else if (case_insensitive)
             containsCaseInsensitive(line, query)
         else

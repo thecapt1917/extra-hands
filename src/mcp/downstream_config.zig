@@ -154,13 +154,6 @@ fn dupEnvArray(allocator: std.mem.Allocator, v_opt: ?std.json.Value) ![]const En
     return list.toOwnedSlice(allocator);
 }
 
-pub fn isSensitiveHeader(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "authorization") or
-        std.ascii.eqlIgnoreCase(name, "x-api-key") or
-        std.ascii.eqlIgnoreCase(name, "cookie") or
-        std.ascii.eqlIgnoreCase(name, "proxy-authorization");
-}
-
 fn hasCrlf(s: []const u8) bool {
     return std.mem.indexOfAny(u8, s, "\r\n") != null;
 }
@@ -426,9 +419,6 @@ test "parseJsonWithEnv supports streamable-http and sse with validation" {
     try std.testing.expectEqual(Transport.streamable_http, s.transport);
     try std.testing.expectEqualStrings("https://mcp.example.com/mcp", s.url.?);
     try std.testing.expectEqual(@as(usize, 2), s.headers.len);
-    try std.testing.expect(isSensitiveHeader("Authorization"));
-    try std.testing.expect(isSensitiveHeader("x-api-key"));
-    try std.testing.expect(!isSensitiveHeader("X-Custom"));
 
     var found_auth = false;
     for (s.headers) |h| {

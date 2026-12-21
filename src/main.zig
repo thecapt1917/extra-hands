@@ -21,7 +21,6 @@ comptime {
     _ = @import("instance.zig");
     _ = @import("core/path.zig");
     _ = @import("core/files.zig");
-    _ = @import("core/regex.zig");
     _ = @import("core/search.zig");
     _ = @import("core/outline.zig");
     _ = @import("core/guard.zig");
@@ -93,6 +92,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "__extra-hands-code-worker")) {
+        return @import("codemode/worker.zig").run(io);
+    }
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-version")) {
         const line = try std.fmt.allocPrint(arena, "{s} {s}\n", .{ version.app_name, version.version });
         try writeStdout(io, line);

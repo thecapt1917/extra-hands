@@ -100,6 +100,21 @@ pub fn configDir(allocator: std.mem.Allocator, io: Io, env: *const std.process.E
     return std.fs.path.join(allocator, &.{ home, ".extra-hands" });
 }
 
+/// Reads a `\n`-terminated line into `out`. Returns false at EOF with no further
+/// bytes, true when a line (complete or final partial) was read.
+pub fn readLine(reader: *Io.Reader, allocator: std.mem.Allocator, out: *std.ArrayList(u8), limit: usize) !bool {
+    out.clearRetainingCapacity();
+    while (out.items.len < limit) {
+        const b = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => return out.items.len > 0,
+            else => return err,
+        };
+        if (b == '\n') return true;
+        try out.append(allocator, b);
+    }
+    return error.LineTooLong;
+}
+
 fn fileExists(io: Io, path: []const u8) bool {
     _ = Io.Dir.statFile(Io.Dir.cwd(), io, path, .{}) catch return false;
     return true;
@@ -162,28 +177,28 @@ pub fn applyEnvPair(allocator: std.mem.Allocator, env: *const std.process.Enviro
     const key = std.mem.trim(u8, raw_key, " \t\r\n");
     const val = stripQuotes(std.mem.trim(u8, raw_val, " \t\r\n"));
 
-    if (std.mem.eql(u8, key, "EXTRA_HANDS_CONNECT") or std.mem.eql(u8, key, "CONNECT")) {
+    if (std.mem.eql(u8, key, "EXTRA_HANDS_CONNECT")) {
         if (val.len == 0) return;
         const mode = ConnectMode.parse(val) orelse return error.InvalidConnect;
         cfg.connect = mode;
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_PORT") or std.mem.eql(u8, key, "PORT")) {
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_PORT")) {
         if (val.len == 0) return;
         const p = try std.fmt.parseInt(u16, val, 10);
         if (p == 0) return error.InvalidPort;
         cfg.listen_port = p;
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_LISTEN_HOST") or std.mem.eql(u8, key, "LISTEN_HOST")) {
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_LISTEN_HOST")) {
         cfg.listen_host = if (val.len == 0) null else try allocator.dupe(u8, val);
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_PUBLIC_URL") or std.mem.eql(u8, key, "PUBLIC_BASE_URL") or std.mem.eql(u8, key, "PUBLIC_URL")) {
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_PUBLIC_URL")) {
         cfg.public_base_url = if (val.len == 0) null else try allocator.dupe(u8, std.mem.trimEnd(u8, val, "/"));
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_WORKSPACE") or std.mem.eql(u8, key, "WORKSPACE")) {
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_WORKSPACE")) {
         if (val.len > 0) {
             cfg.workspace = try expandWorkspace(allocator, env, val);
         }
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_HOLD_MS") or std.mem.eql(u8, key, "HOLD_MS")) {
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_HOLD_MS")) {
         if (val.len == 0) return;
         const ms = try std.fmt.parseInt(u32, val, 10);
         cfg.hold_ms = clampHoldMs(ms);
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_OAUTH_HOSTS") or std.mem.eql(u8, key, "OAUTH_ALLOWED_HOSTS")) {
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_OAUTH_HOSTS")) {
         var hosts: std.ArrayList([]const u8) = .empty;
         if (val.len > 0) {
             var it = std.mem.splitScalar(u8, val, ',');
@@ -249,7 +264,7 @@ pub fn load(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     defer allocator.free(home_env);
     try applyDotEnvFile(allocator, io, env, &cfg, home_env);
 
-    // 2. Project-local ./.env (skipped when EXTRA_HANDS_HOME / GEMINI_*_HOME isolates a run).
+    // 2. Explicit env file or legacy project-local ./.env (only EXTRA_HANDS_* keys are recognized).
     const isolated = getEnvAny(env, &.{ "EXTRA_HANDS_HOME", "GEMINI_HANDS_HOME", "GEMINI_SPACE_HOME" }) != null;
     if (env.get("EXTRA_HANDS_ENV_FILE")) |custom_env| {
         if (custom_env.len > 0) try applyDotEnvFile(allocator, io, env, &cfg, custom_env);
@@ -307,15 +322,20 @@ pub fn secretDirPermissions() Io.File.Permissions {
 /// Creates parent directories (best-effort 0700 on POSIX) and writes `data` to
 /// `path` with mode 0600. Used for auth.json, oauth.json, http.json.
 pub fn writeSecretFile(allocator: std.mem.Allocator, io: Io, path: []const u8, data: []const u8) !void {
-    _ = allocator;
     if (std.fs.path.dirname(path)) |dir| {
         _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, secretDirPermissions()) catch {};
     }
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp);
     try Io.Dir.writeFile(Io.Dir.cwd(), io, .{
-        .sub_path = path,
+        .sub_path = tmp,
         .data = data,
         .flags = .{ .permissions = secretFilePermissions() },
     });
+    if (Io.Dir.rename(Io.Dir.cwd(), tmp, Io.Dir.cwd(), path, io)) |_| {} else |_| {
+        Io.Dir.deleteFile(Io.Dir.cwd(), io, path) catch {};
+        try Io.Dir.rename(Io.Dir.cwd(), tmp, Io.Dir.cwd(), path, io);
+    }
     switch (builtin.os.tag) {
         .windows => {},
         else => Io.Dir.setFilePermissions(Io.Dir.cwd(), io, path, secretFilePermissions(), .{}) catch {},
@@ -398,6 +418,46 @@ pub fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s
     try out.append(allocator, '"');
 }
 
+pub fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
+    switch (v) {
+        .null => try out.appendSlice(allocator, "null"),
+        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+        .integer => |n| {
+            const s = try std.fmt.allocPrint(allocator, "{d}", .{n});
+            defer allocator.free(s);
+            try out.appendSlice(allocator, s);
+        },
+        .float => |f| {
+            const s = try std.fmt.allocPrint(allocator, "{d}", .{f});
+            defer allocator.free(s);
+            try out.appendSlice(allocator, s);
+        },
+        .number_string => |ns| try out.appendSlice(allocator, ns),
+        .string => |s| try appendJsonString(allocator, out, s),
+        .array => |arr| {
+            try out.append(allocator, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendJsonValue(allocator, out, item);
+            }
+            try out.append(allocator, ']');
+        },
+        .object => |obj| {
+            try out.append(allocator, '{');
+            var first = true;
+            var it = obj.iterator();
+            while (it.next()) |kv| {
+                if (!first) try out.append(allocator, ',');
+                first = false;
+                try appendJsonString(allocator, out, kv.key_ptr.*);
+                try out.append(allocator, ':');
+                try appendJsonValue(allocator, out, kv.value_ptr.*);
+            }
+            try out.append(allocator, '}');
+        },
+    }
+}
+
 test "applyDotEnv parses comments, quotes, export, and CRLF" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -407,11 +467,13 @@ test "applyDotEnv parses comments, quotes, export, and CRLF" {
     const dotenv =
         "# comment line\r\n" ++
         "EXTRA_HANDS_CONNECT=cloudflare\r\n" ++
-        "export PORT=\"9090\"\r\n" ++
+        "export EXTRA_HANDS_PORT=\"9090\"\r\n" ++
         "EXTRA_HANDS_PUBLIC_URL='https://demo.example.com/'\r\n" ++
         "EXTRA_HANDS_WORKSPACE=D:\\DEV\\demo\r\n" ++
         "EXTRA_HANDS_HOLD_MS=999999\r\n" ++
-        "EXTRA_HANDS_OAUTH_HOSTS=a.example.com, b.example.com\r\n";
+        "EXTRA_HANDS_OAUTH_HOSTS=a.example.com, b.example.com\r\n" ++
+        "PORT=1234\r\n" ++
+        "WORKSPACE=C:\\elsewhere\r\n";
     try applyDotEnv(a, &env, &cfg, dotenv);
     try std.testing.expectEqual(ConnectMode.cloudflare, cfg.connect);
     try std.testing.expectEqual(@as(u16, 9090), cfg.listen_port);
@@ -422,7 +484,7 @@ test "applyDotEnv parses comments, quotes, export, and CRLF" {
     try std.testing.expectEqualStrings("a.example.com", cfg.oauth_allowed_hosts[0]);
     try std.testing.expectEqualStrings("b.example.com", cfg.oauth_allowed_hosts[1]);
 
-    // Empty PUBLIC_URL clears public_base_url
+    // Bare generic keys in .env are ignored; empty EXTRA_HANDS_PUBLIC_URL clears it.
     try applyDotEnv(a, &env, &cfg, "EXTRA_HANDS_PUBLIC_URL=\n");
     try std.testing.expect(cfg.public_base_url == null);
 }

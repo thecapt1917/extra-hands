@@ -32,17 +32,6 @@ pub fn utf8Floor(s: []const u8, idx: usize) usize {
 
 pub const ReadMode = enum { head, tail };
 
-pub fn readFile(
-    allocator: std.mem.Allocator,
-    io: Io,
-    abs_path: []const u8,
-    start_line_opt: ?usize,
-    end_line_opt: ?usize,
-    byte_offset_opt: ?usize,
-) !ReadResult {
-    return readFileMode(allocator, io, abs_path, start_line_opt, end_line_opt, byte_offset_opt, .head, null);
-}
-
 pub fn readFileMode(
     allocator: std.mem.Allocator,
     io: Io,
@@ -56,7 +45,6 @@ pub fn readFileMode(
     if (mode == .tail and (start_line_opt != null or end_line_opt != null or byte_offset_opt != null)) {
         return error.ConflictingReadArgs;
     }
-    // Check image magic first if within image size cap.
     const stat = try Io.Dir.statFile(Io.Dir.cwd(), io, abs_path, .{});
     if (stat.kind != .file) return error.NotARegularFile;
     if (stat.size <= max_image_bytes) {
@@ -64,12 +52,55 @@ pub fn readFileMode(
         if (detectImageMime(raw)) |mime| {
             return .{ .image = .{ .mime = mime, .data = raw } };
         }
-        return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt, mode, lines_opt) };
+        defer allocator.free(raw);
+        return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt, mode, lines_opt, null) };
+    }
+    if (mode == .head and start_line_opt == null and end_line_opt == null and byte_offset_opt == null and lines_opt == null) {
+        // Whole-file default only needs the first max_read_lines / max_read_bytes.
+        const read_cap = max_read_bytes + max_read_bytes / 2 + 4096;
+        var prefix: std.ArrayList(u8) = .empty;
+        defer prefix.deinit(allocator);
+        const file = try Io.Dir.openFileAbsolute(io, abs_path, .{});
+        defer file.close(io);
+        var chunk: [16 * 1024]u8 = undefined;
+        var complete_len: usize = 0;
+        while (prefix.items.len < read_cap) {
+            const n = file.readStreaming(io, &.{&chunk}) catch break;
+            if (n == 0) break;
+            const take = @min(n, read_cap - prefix.items.len);
+            try prefix.appendSlice(allocator, chunk[0..take]);
+            if (take < n) break;
+        }
+        const truncated_read = prefix.items.len < stat.size;
+        complete_len = if (truncated_read) blk: {
+            const nl = std.mem.lastIndexOfScalar(u8, prefix.items, '\n') orelse prefix.items.len;
+            break :blk nl;
+        } else prefix.items.len;
+        const total_lines = if (truncated_read) countFileLines(io, abs_path) else null;
+        return .{ .text = try formatTextWindow(allocator, abs_path, prefix.items[0..complete_len], null, null, null, .head, null, total_lines) };
     }
     const raw = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, abs_path, allocator, .limited(max_text_file_bytes));
     defer allocator.free(raw);
     if (detectImageMime(raw) != null) return error.ImageTooLarge;
-    return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt, mode, lines_opt) };
+    return .{ .text = try formatTextWindow(allocator, abs_path, raw, start_line_opt, end_line_opt, byte_offset_opt, mode, lines_opt, null) };
+}
+
+fn countFileLines(io: Io, abs_path: []const u8) usize {
+    const file = Io.Dir.openFileAbsolute(io, abs_path, .{}) catch return 0;
+    defer file.close(io);
+    var total: usize = 0;
+    var last: u8 = '\n';
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(io, &.{&chunk}) catch break;
+        if (n == 0) break;
+        for (chunk[0..n]) |ch| {
+            if (ch == '\n') total += 1;
+        }
+        last = chunk[n - 1];
+    }
+    if (last != '\n') total += 1;
+    return total;
 }
 
 fn formatTextWindow(
@@ -81,6 +112,7 @@ fn formatTextWindow(
     byte_offset_opt: ?usize,
     mode: ReadMode,
     lines_opt: ?usize,
+    total_override: ?usize,
 ) ![]const u8 {
     // Count total lines and build selected slice.
     var lines: std.ArrayList([]const u8) = .empty;
@@ -93,7 +125,7 @@ fn formatTextWindow(
     if (lines.items.len > 0 and raw.len > 0 and raw[raw.len - 1] == '\n') {
         _ = lines.pop();
     }
-    const total = lines.items.len;
+    const total = total_override orelse lines.items.len;
     if (total == 0) {
         return std.fmt.allocPrint(allocator, "Empty file: {s}", .{abs_path});
     }
@@ -131,8 +163,9 @@ fn formatTextWindow(
         return std.fmt.allocPrint(allocator, "StartLine {d} exceeds file length ({d} lines) for {s}", .{ start_line, total, abs_path });
     }
     const max_lines_window = @max(@as(usize, 1), @min(max_read_lines, lines_opt orelse max_read_lines));
+    const available = lines.items.len;
     const requested_end = end_line_opt orelse (start_line + max_lines_window - 1);
-    const capped_end = @min(total, @min(requested_end, start_line + max_lines_window - 1));
+    const capped_end = @min(available, @min(requested_end, start_line + max_lines_window - 1));
     const lines_truncated = capped_end < total;
 
     var numbered: std.ArrayList(u8) = .empty;

@@ -20,7 +20,7 @@ fn currentPid() u32 {
     if (builtin.os.tag == .windows) {
         return std.os.windows.GetCurrentProcessId();
     }
-    return @intCast(std.os.linux.getpid());
+    return @intCast(std.posix.system.getpid());
 }
 
 pub fn lockPath(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {

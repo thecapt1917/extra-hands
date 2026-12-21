@@ -11,19 +11,17 @@ const max_done_tasks: usize = 32;
 const PipeCapture = struct {
     io: Io,
     file: Io.File,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     buf: std.ArrayList(u8) = .empty,
     allocator: std.mem.Allocator,
     dropped: bool = false,
 
     fn lock(self: *PipeCapture) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *PipeCapture) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn drain(self: *PipeCapture) void {
@@ -162,18 +160,16 @@ pub fn effectiveHoldMs(wait_ms_opt: ?u32, is_daemon: bool, cfg_hold_ms: u32) u32
 pub const TaskManager = struct {
     allocator: std.mem.Allocator,
     io: Io,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     seq: u64 = 0,
     tasks: std.ArrayList(*Task) = .empty,
 
     pub fn lock(self: *TaskManager) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     pub fn unlock(self: *TaskManager) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     pub fn init(allocator: std.mem.Allocator, io: Io) TaskManager {
@@ -223,7 +219,7 @@ pub const TaskManager = struct {
         }
     }
 
-    fn formatOutput(allocator: std.mem.Allocator, exit_code: i32, stdout_bytes: []const u8, stderr_bytes: []const u8) ![]u8 {
+    fn formatOutput(allocator: std.mem.Allocator, exit_code: i32, stdout_bytes: []const u8, stderr_bytes: []const u8, dropped: bool) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         const header = try std.fmt.allocPrint(allocator, "Command exited with code {d}.\n", .{exit_code});
@@ -237,6 +233,7 @@ pub const TaskManager = struct {
             try out.appendSlice(allocator, stderr_bytes);
             if (stderr_bytes[stderr_bytes.len - 1] != '\n') try out.append(allocator, '\n');
         }
+        if (dropped) try out.appendSlice(allocator, "[Output truncated at 256 KB.]\n");
         return out.toOwnedSlice(allocator);
     }
 
@@ -245,11 +242,20 @@ pub const TaskManager = struct {
     fn writeTempCmdScript(self: *TaskManager, temp_dir: ?[]const u8, workspace: []const u8, id: []const u8, command: []const u8) ![]const u8 {
         const base = if (temp_dir) |td| (if (td.len > 0) td else workspace) else workspace;
         const trimmed = std.mem.trimEnd(u8, base, "\\/");
-        const script_path = try std.fmt.allocPrint(self.allocator, "{s}\\.eh_{s}.cmd", .{ trimmed, id });
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const suffix = std.fmt.bytesToHex(rnd, .lower);
+        const script_path = try std.fmt.allocPrint(self.allocator, "{s}\\.eh_{s}_{s}.cmd", .{ trimmed, id, suffix });
         errdefer self.allocator.free(script_path);
         const content = try std.fmt.allocPrint(self.allocator, "@echo off\r\n{s}\r\n", .{command});
         defer self.allocator.free(content);
-        try Io.Dir.writeFile(Io.Dir.cwd(), self.io, .{ .sub_path = script_path, .data = content });
+        const file = try Io.Dir.createFile(Io.Dir.cwd(), self.io, script_path, .{
+            .truncate = true,
+            .exclusive = true,
+            .permissions = if (builtin.os.tag == .windows) .default_file else Io.File.Permissions.fromMode(0o600),
+        });
+        defer file.close(self.io);
+        try file.writeStreamingAll(self.io, content);
         return script_path;
     }
 
@@ -384,7 +390,8 @@ pub const TaskManager = struct {
         const err_bytes = if (task.stderr_cap) |ec| try ec.snapshot(allocator) else try allocator.alloc(u8, 0);
         defer allocator.free(err_bytes);
         const code = exit_flag.load(.acquire);
-        const formatted = try formatOutput(allocator, code, out_bytes, err_bytes);
+        const dropped = (if (task.stdout_cap) |sc| sc.dropped else false) or (if (task.stderr_cap) |ec| ec.dropped else false);
+        const formatted = try formatOutput(allocator, code, out_bytes, err_bytes, dropped);
 
         // Foreground command completed within hold_ms: remove it from background tasks list.
         self.lock();
@@ -475,9 +482,9 @@ pub const TaskManager = struct {
             if (std.mem.eql(u8, action, "kill")) {
                 if (t.child) |*c| {
                     killProcessTree(self.allocator, self.io, c);
-                    t.cleanupHandles(self.allocator, self.io);
                     self.allocator.free(t.status);
                     t.status = try self.allocator.dupe(u8, "killed");
+                    // Handles/threads are joined later by pruneDone/deinit outside this call.
                     return std.fmt.allocPrint(allocator, "Killed {s}.", .{t.id});
                 }
                 return std.fmt.allocPrint(allocator, "{s} is already {s}.", .{ t.id, t.status });

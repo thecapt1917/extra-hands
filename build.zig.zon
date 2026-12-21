@@ -3,7 +3,12 @@
     .version = "0.1.13",
     .fingerprint = 0x9cb57358a3e447cb,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .regex = .{
+            .url = "https://github.com/muhammad-fiaz/regex.zig/archive/refs/tags/0.0.2.tar.gz",
+            .hash = "regex-0.0.2-7f9IuKFaCgAkaYHM_0gCjcbKkXN8EogWrCk1vLItp2tX",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

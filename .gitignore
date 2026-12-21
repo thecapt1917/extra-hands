@@ -5,13 +5,14 @@ gemini-hands-go/
 .zig-cache/
 zig-out/
 bin/
-
-# Local test scripts
-tests/
+zig-pkg/
 
 # Local environment configuration
 .env
 
 # Internal planning & rewrite notes
 REWRITE2ZIG.md
-docs/
+
+# Python bytecode
+__pycache__/
+*.pyc

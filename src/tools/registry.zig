@@ -35,12 +35,7 @@ pub const ToolResult = struct {
     is_error: bool = false,
 };
 
-// Thread-local/active services pointer for Code Mode re-entrant tool calls on single-threaded stdio loop.
-var active_services: ?Services = null;
 
-pub fn setActiveServices(svc: Services) void {
-    active_services = svc;
-}
 
 pub fn instructions(allocator: std.mem.Allocator, rt: *runtime_mod.Runtime) ![]u8 {
     const idx = try skills_mod.loadIndex(allocator, rt.io, rt.workspace, rt.home, false);
@@ -122,7 +117,7 @@ fn codeInvokeAdapter(
     args_val: ?std.json.Value,
     raw_args_json: []const u8,
 ) anyerror!codemode_mod.InvokeResult {
-    const svc = active_services orelse return error.ServicesUnavailable;
+    const svc = rt.services orelse return error.ServicesUnavailable;
     const res = try call(allocator, rt, svc, session_id, tool_name, args_val, raw_args_json);
     return .{ .text = res.text, .is_error = res.is_error };
 }
@@ -136,7 +131,6 @@ pub fn call(
     args_val: ?std.json.Value,
     raw_args_json: []const u8,
 ) !ToolResult {
-    setActiveServices(svc);
     const res = dispatch(allocator, rt, svc, session_id, tool_name, args_val) catch |err| {
         const path_ctx: ?[]const u8 = if (args_val) |av| (if (av == .object) getString(av.object, "Path") else null) else null;
         const msg = if (path_ctx != null and (err == error.FileNotFound or err == error.DirectoryNotFound or err == error.OutsideWorkspace or err == error.NotDir))
@@ -308,10 +302,8 @@ fn dispatch(
             if (guard_mod.destructiveReason(cmd)) |reason| {
                 if (!(confirm and rt.consumeApproval(session_id, cmd))) {
                     const approval = try rt.requestApproval(session_id, cmd, reason);
-                    const where = blk: {
-                        const u = rt.webApprovalUrl();
-                        break :blk if (u.len > 0) u else "/web/";
-                    };
+                    const u = try rt.webApprovalUrl(allocator);
+                    const where = if (u.len > 0) u else "/web/";
                     const msg = try std.fmt.allocPrint(
                         allocator,
                         "Refused a destructive command ({s}). The owner must approve request {s} on the audit page ({s}), then retry the same command with Confirm set to true. Command: {s}",

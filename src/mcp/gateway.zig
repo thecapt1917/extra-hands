@@ -59,17 +59,15 @@ const TimeoutCtx = struct {
     timeout_ms: u32,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     killed: bool = false,
 
     fn lock(self: *TimeoutCtx) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *TimeoutCtx) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn run(self: *TimeoutCtx) void {
@@ -85,15 +83,6 @@ const TimeoutCtx = struct {
         defer self.unlock();
         if (!self.done.load(.acquire) and !self.killed) {
             self.fired.store(true, .release);
-            self.child.kill(self.io);
-            self.killed = true;
-        }
-    }
-
-    fn killIfNeeded(self: *TimeoutCtx) void {
-        self.lock();
-        defer self.unlock();
-        if (!self.killed) {
             self.child.kill(self.io);
             self.killed = true;
         }
@@ -116,7 +105,7 @@ const Client = struct {
     io: Io,
     parent_env: *const std.process.Environ.Map,
     spec: downstream_config.ServerSpec,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     transport: TransportState = .{ .stdio = null },
     next_id: u64 = 1,
     tools: std.ArrayList(ToolMeta) = .empty,
@@ -124,13 +113,11 @@ const Client = struct {
     tools_stale: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn lock(self: *Client) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *Client) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn clearTools(self: *Client) void {
@@ -621,57 +608,8 @@ fn extractCallResult(allocator: std.mem.Allocator, val: std.json.Value) !CallRes
     return .{ .text = try raw.toOwnedSlice(allocator), .is_error = is_err };
 }
 
-fn readLine(reader: *Io.Reader, allocator: std.mem.Allocator, out: *std.ArrayList(u8), limit: usize) !bool {
-    while (out.items.len < limit) {
-        const b = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => return out.items.len > 0,
-            else => return err,
-        };
-        if (b == '\n') return true;
-        try out.append(allocator, b);
-    }
-    return error.LineTooLong;
-}
-
-fn appendValueJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
-    switch (v) {
-        .null => try out.appendSlice(allocator, "null"),
-        .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |n| {
-            const s = try std.fmt.allocPrint(allocator, "{d}", .{n});
-            defer allocator.free(s);
-            try out.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            const s = try std.fmt.allocPrint(allocator, "{d}", .{f});
-            defer allocator.free(s);
-            try out.appendSlice(allocator, s);
-        },
-        .number_string => |ns| try out.appendSlice(allocator, ns),
-        .string => |s| try config.appendJsonString(allocator, out, s),
-        .array => |arr| {
-            try out.append(allocator, '[');
-            for (arr.items, 0..) |item, i| {
-                if (i > 0) try out.append(allocator, ',');
-                try appendValueJson(allocator, out, item);
-            }
-            try out.append(allocator, ']');
-        },
-        .object => |obj| {
-            try out.append(allocator, '{');
-            var first = true;
-            var it = obj.iterator();
-            while (it.next()) |kv| {
-                if (!first) try out.append(allocator, ',');
-                first = false;
-                try config.appendJsonString(allocator, out, kv.key_ptr.*);
-                try out.append(allocator, ':');
-                try appendValueJson(allocator, out, kv.value_ptr.*);
-            }
-            try out.append(allocator, '}');
-        },
-    }
-}
+const readLine = config.readLine;
+const appendValueJson = config.appendJsonValue;
 
 test "splitNamespaced handles valid and invalid tool names" {
     const a = Gateway.splitNamespaced("mock__echo").?;

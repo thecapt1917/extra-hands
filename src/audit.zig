@@ -22,19 +22,17 @@ pub const AuditLog = struct {
     io: Io,
     path: ?[]const u8,
     max_bytes: usize = max_audit_bytes,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     entries: std.ArrayList(Entry) = .empty,
     total_calls: u64 = 0,
     total_errors: u64 = 0,
 
     pub fn lock(self: *AuditLog) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     pub fn unlock(self: *AuditLog) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     pub fn init(allocator: std.mem.Allocator, io: Io, path: ?[]const u8) AuditLog {
@@ -93,16 +91,32 @@ pub const AuditLog = struct {
             Io.Dir.createDirPath(Io.Dir.cwd(), self.io, dir) catch {};
         }
 
+        // Serialize appends/rotation across processes (stdio + serve share audit.jsonl).
+        const lock_path = try std.fmt.allocPrint(self.allocator, "{s}.lock", .{path});
+        defer self.allocator.free(lock_path);
+        const lock_file = Io.Dir.createFile(Io.Dir.cwd(), self.io, lock_path, .{
+            .read = true,
+            .truncate = false,
+            .permissions = config.secretFilePermissions(),
+        }) catch null;
+        var locked = false;
+        if (lock_file) |lf| {
+            if (lf.lock(self.io, .exclusive)) |_| locked = true else |_| {}
+        }
+        defer if (lock_file) |lf| {
+            if (locked) lf.unlock(self.io);
+            lf.close(self.io);
+        };
+
         // Rotate at max_bytes (5 MiB) -> audit.jsonl.1
-        var offset: u64 = 0;
         if (Io.Dir.statFile(Io.Dir.cwd(), self.io, path, .{})) |st| {
             if (st.size >= self.max_bytes) {
                 const rot = try std.fmt.allocPrint(self.allocator, "{s}.1", .{path});
                 defer self.allocator.free(rot);
-                Io.Dir.rename(Io.Dir.cwd(), path, Io.Dir.cwd(), rot, self.io) catch {};
-                offset = 0;
-            } else {
-                offset = st.size;
+                Io.Dir.rename(Io.Dir.cwd(), path, Io.Dir.cwd(), rot, self.io) catch {
+                    Io.Dir.deleteFile(Io.Dir.cwd(), self.io, rot) catch {};
+                    Io.Dir.rename(Io.Dir.cwd(), path, Io.Dir.cwd(), rot, self.io) catch {};
+                };
             }
         } else |_| {}
 
@@ -125,10 +139,12 @@ pub const AuditLog = struct {
 
         const file = Io.Dir.createFile(Io.Dir.cwd(), self.io, path, .{
             .truncate = false,
+            .read = true,
             .permissions = config.secretFilePermissions(),
         }) catch return;
         defer file.close(self.io);
-        try file.writePositionalAll(self.io, line.items, offset);
+        const st = file.stat(self.io) catch return;
+        try file.writePositionalAll(self.io, line.items, st.size);
     }
 };
 

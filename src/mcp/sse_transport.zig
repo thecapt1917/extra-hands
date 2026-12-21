@@ -57,7 +57,7 @@ pub const SseTransport = struct {
     io: Io,
     base_url: []const u8,
     headers: []const downstream_config.Header,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     endpoint: ?[]u8 = null,
     endpoint_err: bool = false,
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -77,13 +77,11 @@ pub const SseTransport = struct {
     }
 
     fn lock(self: *SseTransport) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     fn unlock(self: *SseTransport) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     fn ensureStarted(self: *SseTransport) void {
@@ -269,9 +267,19 @@ pub const SseTransport = struct {
             }
         }
 
-        self.lock();
-        try self.pending.append(self.allocator, .{ .id = expected_id });
-        self.unlock();
+        while (true) {
+            self.lock();
+            const full = self.pending.items.len >= max_pending;
+            if (!full) {
+                self.pending.append(self.allocator, .{ .id = expected_id }) catch {
+                    self.unlock();
+                    return error.OutOfMemory;
+                };
+            }
+            self.unlock();
+            if (!full) break;
+            self.io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch {};
+        }
         errdefer {
             self.lock();
             for (self.pending.items, 0..) |p, i| {

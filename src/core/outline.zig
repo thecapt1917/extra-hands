@@ -239,14 +239,14 @@ fn walkOutline(
         const full = try std.fs.path.join(allocator, &.{ abs_dir, entry.name });
         defer allocator.free(full);
 
-        const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
-        defer allocator.free(allowed);
-
         if (entry.kind == .directory) {
+            const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
+            defer allocator.free(allowed);
             if (!search_mod.shouldSkipDir(entry.name) and depth < max_depth) {
-                try walkOutline(allocator, io, full, depth + 1, max_depth, max_files, include_private, workspace, home, matched_files, omitted_files, out);
+                try walkOutline(allocator, io, allowed, depth + 1, max_depth, max_files, include_private, workspace, home, matched_files, omitted_files, out);
             }
         } else if (entry.kind == .file) {
+            if (!(try path_mod.within(allocator, full, workspace)) or try path_mod.isSensitive(allocator, full, home)) continue;
             if (detectLang(full) == .unknown) continue;
             if (matched_files.* >= max_files) {
                 omitted_files.* += 1;

@@ -62,22 +62,21 @@ pub const Runtime = struct {
     yolo: bool = false,
     sandbox_mode: sandbox_mod.Mode = .none,
     audit: audit_mod.AuditLog,
-    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.Io.Mutex = .init,
     claims: std.ArrayList(Claim) = .empty,
     memories: std.ArrayList(MemEntry) = .empty,
     plans: std.ArrayList(Plan) = .empty,
     require_web_approval: bool = false,
     approval_url: []const u8 = "",
     approvals: std.ArrayList(Approval) = .empty,
+    services: ?@import("../tools/registry.zig").Services = null,
 
     pub fn lock(self: *Runtime) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        self.mutex.lockUncancelable(self.io);
     }
 
     pub fn unlock(self: *Runtime) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock(self.io);
     }
 
     pub fn init(
@@ -151,7 +150,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         for (self.claims.items) |c| {
-            if (try path_mod.within(self.allocator, canon_path, c.path)) {
+            if (try path_mod.within(self.allocator, canon_path, c.path) or try path_mod.within(self.allocator, c.path, canon_path)) {
                 if (!std.mem.eql(u8, c.owner, owner)) {
                     return error.PathClaimedByOtherSession;
                 }
@@ -444,10 +443,10 @@ pub const Runtime = struct {
         return self.require_web_approval;
     }
 
-    pub fn webApprovalUrl(self: *Runtime) []const u8 {
+    pub fn webApprovalUrl(self: *Runtime, allocator: std.mem.Allocator) ![]u8 {
         self.lock();
         defer self.unlock();
-        return self.approval_url;
+        return allocator.dupe(u8, self.approval_url);
     }
 
     fn freeApproval(self: *Runtime, a: Approval) void {
