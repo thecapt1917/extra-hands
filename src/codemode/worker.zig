@@ -18,6 +18,7 @@ const Shared = struct {
     stdout: Io.File,
     write_mutex: Io.Mutex = .init,
     pending_mutex: Io.Mutex = .init,
+    pending_cond: Io.Condition = .init,
     pending: std.StringHashMapUnmanaged(*Pending) = .empty,
     closed: bool = false,
     next_id: i64 = 0,
@@ -76,24 +77,26 @@ const Rpc = struct {
 
     fn sendRpc(self: *Rpc, payload: []const u8, id_str: []const u8, p: *Pending) ![]const u8 {
         self.sh.send(payload);
-        const deadline_ns: i96 = std.Io.Clock.awake.now(self.sh.io).nanoseconds;
-        const tmo_ns: i96 = @as(i96, @intCast(self.sh.tool_timeout_ms)) * 1_000_000;
-        while (true) {
-            self.sh.io.sleep(Io.Duration.fromMilliseconds(1), .awake) catch {};
-            self.sh.lockPending();
-            const done = p.done;
-            const closed = self.sh.closed;
-            const msg = p.msg;
-            self.sh.unlockPending();
-            if (done) return msg;
-            if (closed) return error.ParentClosed;
-            if (std.Io.Clock.awake.now(self.sh.io).nanoseconds - deadline_ns > tmo_ns) {
-                self.sh.lockPending();
-                _ = self.sh.pending.remove(id_str);
-                self.sh.unlockPending();
-                return error.ToolTimeout;
-            }
+        const deadline: Io.Timeout = .{
+            .deadline = Io.Clock.Timestamp.fromNow(self.sh.io, .{
+                .raw = Io.Duration.fromMilliseconds(@intCast(self.sh.tool_timeout_ms)),
+                .clock = .awake,
+            }),
+        };
+        self.sh.lockPending();
+        defer self.sh.unlockPending();
+        while (!p.done and !self.sh.closed) {
+            self.sh.pending_cond.waitTimeout(self.sh.io, &self.sh.pending_mutex, deadline) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {
+                    if (p.done) return p.msg;
+                    if (self.sh.closed) return error.ParentClosed;
+                    _ = self.sh.pending.remove(id_str);
+                    return error.ToolTimeout;
+                },
+            };
         }
+        if (p.done) return p.msg;
+        return error.ParentClosed;
     }
 
     fn call(self: *Rpc, a: std.mem.Allocator, name: []const u8, args_json: []const u8) ![]const u8 {
@@ -283,17 +286,22 @@ pub fn run(io: Io) !void {
                     else => continue,
                 };
                 const id_str = std.fmt.allocPrint(alloc, "{d}", .{id}) catch continue;
+                defer alloc.free(id_str);
                 rsh.lockPending();
+                var woke = false;
                 if (rsh.pending.get(id_str)) |p| {
                     p.msg = alloc.dupe(u8, line.items) catch "";
                     p.done = true;
                     _ = rsh.pending.remove(id_str);
+                    woke = true;
                 }
                 rsh.unlockPending();
+                if (woke) rsh.pending_cond.broadcast(rsh.io);
             }
             rsh.lockPending();
             rsh.closed = true;
             rsh.unlockPending();
+            rsh.pending_cond.broadcast(rsh.io);
         }
     };
 
