@@ -33,43 +33,93 @@ const web_security_headers: [web_mod.security_headers_len]Header = blk: {
     break :blk hdrs;
 };
 
+// OAuth /authorize responds with 302 redirects to the validated MCP client callback;
+// Chromium enforces form-action against 302 targets, so allow https and loopback here.
+const authorize_security_headers = [_]Header{
+    .{ .name = "X-Frame-Options", .value = "DENY" },
+    .{ .name = "X-Content-Type-Options", .value = "nosniff" },
+    .{ .name = "Referrer-Policy", .value = "same-origin" },
+    .{ .name = "Cache-Control", .value = "no-store" },
+    .{ .name = "Content-Security-Policy", .value = "default-src 'none'; img-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'none'" },
+};
+
 
 fn webClientKey(allocator: std.mem.Allocator, req: Request, peer: net.IpAddress) []const u8 {
     _ = req;
     return formatIpOnly(allocator, peer) catch "local";
 }
 
-/// True when a browser `Origin` header does not match the Host header, the
-/// configured public base URL, or a localhost page on the same authority.
+const Authority = struct { host: []const u8, port: u16 };
+
+fn parseAuthority(authority: []const u8, fallback_port: u16) ?Authority {
+    if (authority.len == 0) return null;
+    var host = authority;
+    var port: u16 = fallback_port;
+    if (std.mem.startsWith(u8, authority, "[")) {
+        const end = std.mem.indexOfScalar(u8, authority, ']') orelse return null;
+        host = authority[1..end];
+        if (end + 1 < authority.len) {
+            if (authority[end + 1] != ':') return null;
+            port = std.fmt.parseInt(u16, authority[end + 2 ..], 10) catch return null;
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| {
+        host = authority[0..colon];
+        port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
+    }
+    if (host.len == 0) return null;
+    return .{ .host = host, .port = port };
+}
+
+fn defaultSchemePort(scheme: []const u8) u16 {
+    return if (std.ascii.eqlIgnoreCase(scheme, "https")) 443 else 80;
+}
+
+fn uriAuthority(uri: std.Uri) ?Authority {
+    const host_comp = uri.host orelse return null;
+    const host = switch (host_comp) {
+        .raw => |r| r,
+        .percent_encoded => |pe| pe,
+    };
+    const port = uri.port orelse defaultSchemePort(uri.scheme);
+    if (host.len == 0) return null;
+    return .{ .host = host, .port = port };
+}
+
+fn sameAuthority(a: Authority, b: Authority) bool {
+    if (a.port != b.port) return false;
+    if (std.ascii.eqlIgnoreCase(a.host, b.host)) return true;
+    // Treat loopback aliases (127.0.0.1 / localhost / ::1) on the same port as equivalent.
+    return isLoopbackHost(a.host) and isLoopbackHost(b.host);
+}
+
+/// True when a browser `Origin` header does not match the request `Host`,
+/// `X-Forwarded-Host`, or the configured public base URL. Default ports are
+/// normalized (`https` 443, `http` 80), and loopback aliases share a port.
 fn foreignOrigin(req: Request, public_base_url: ?[]const u8) bool {
     const origin = req.header("origin") orelse return false;
     if (origin.len == 0 or std.mem.eql(u8, origin, "null")) return true;
     const uri = std.Uri.parse(origin) catch return true;
-    const ohost_comp = uri.host orelse return true;
-    const ohost = switch (ohost_comp) {
-        .raw => |r| r,
-        .percent_encoded => |pe| pe,
-    };
+    const oauth = uriAuthority(uri) orelse return true;
     if (public_base_url) |base| {
-        const buri = std.Uri.parse(base) catch return true;
-        const bhost_comp = buri.host orelse return true;
-        const bhost = switch (bhost_comp) {
-            .raw => |r| r,
-            .percent_encoded => |pe| pe,
-        };
-        if (std.ascii.eqlIgnoreCase(ohost, bhost)) return false;
+        const buri = std.Uri.parse(base) catch null;
+        if (buri) |b| {
+            if (uriAuthority(b)) |bath| {
+                if (sameAuthority(oauth, bath)) return false;
+            }
+        }
     }
-    const host = req.header("host") orelse return true;
-    const authority = origin_authority(origin) orelse return true;
-    if (std.ascii.eqlIgnoreCase(authority, host)) return false;
+    if (req.header("host")) |host| {
+        if (parseAuthority(host, defaultSchemePort(uri.scheme))) |hath| {
+            if (sameAuthority(oauth, hath)) return false;
+        }
+    }
+    if (req.header("x-forwarded-host")) |xfh_raw| {
+        const first = std.mem.trim(u8, std.mem.sliceTo(xfh_raw, ','), " \t");
+        if (parseAuthority(first, defaultSchemePort(uri.scheme))) |xfh| {
+            if (sameAuthority(oauth, xfh)) return false;
+        }
+    }
     return true;
-}
-
-fn origin_authority(origin: []const u8) ?[]const u8 {
-    const scheme_end = std.mem.indexOf(u8, origin, "://") orelse return null;
-    const rest = origin[scheme_end + 3 ..];
-    const slash = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
-    return rest[0..slash];
 }
 
 
@@ -240,18 +290,20 @@ fn sendResponse(
 }
 
 fn readRequest(allocator: std.mem.Allocator, reader: *Io.Reader) !?Request {
+    // Read complete lines so the body stays buffered for the Content-Length read.
     var head: std.ArrayList(u8) = .empty;
+    // Request method/target slices point into `head`; the connection arena owns it.
     while (head.items.len < 64 * 1024) {
-        const b = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => return null,
+        const line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.StreamTooLong => return error.RequestTooLarge,
             else => return err,
         };
-        try head.append(allocator, b);
-        if (head.items.len >= 4 and std.mem.eql(u8, head.items[head.items.len - 4 ..], "\r\n\r\n")) break;
+        try head.appendSlice(allocator, line);
+        if (std.mem.endsWith(u8, head.items, "\r\n\r\n")) break;
     }
-    if (head.items.len < 4) return null;
-
-    const header_text = head.items[0 .. head.items.len - 4];
+    const marker = std.mem.indexOf(u8, head.items, "\r\n\r\n") orelse return null;
+    const header_text = head.items[0..marker];
     var line_it = std.mem.splitSequence(u8, header_text, "\r\n");
     const req_line = line_it.next() orelse return null;
     var parts = std.mem.splitScalar(u8, req_line, ' ');
@@ -590,7 +642,7 @@ fn handleConn(ctx: *ConnCtx) void {
     defer conn_arena.deinit();
     const a = conn_arena.allocator();
 
-    var rbuf: [16 * 1024]u8 = undefined;
+    var rbuf: [64 * 1024]u8 = undefined;
     var wbuf: [16 * 1024]u8 = undefined;
     var sreader = ctx.stream.reader(ctx.io, &rbuf);
     var swriter = ctx.stream.writer(ctx.io, &wbuf);
@@ -723,19 +775,25 @@ fn handleRequest(
     peer: net.IpAddress,
     writer: *Io.Writer,
 ) !void {
+    if ((std.mem.startsWith(u8, req.path, "/web") or std.mem.eql(u8, req.path, "/authorize")) and
+        !hostAllowed(req.header("host"), rt.cfg.public_base_url))
+    {
+        try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &.{}, "Forbidden host", false);
+        return;
+    }
     if (foreignOrigin(req, rt.cfg.public_base_url)) {
+        std.debug.print("extra-hands: forbidden origin | path={s} | origin={s} | host={s} | xfh={s} | public_url={s}\n", .{
+            req.path,
+            req.header("origin") orelse "<none>",
+            req.header("host") orelse "<none>",
+            req.header("x-forwarded-host") orelse "<none>",
+            rt.cfg.public_base_url orelse "<none>",
+        });
         try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &.{}, "Forbidden origin", false);
         return;
     }
     if (std.mem.eql(u8, req.method, "OPTIONS")) {
         try sendResponse(allocator, writer, req, 204, "No Content", "text/plain", &.{}, "", require_oauth);
-        return;
-    }
-
-    if ((std.mem.startsWith(u8, req.path, "/web") or std.mem.eql(u8, req.path, "/authorize")) and
-        !hostAllowed(req.header("host"), rt.cfg.public_base_url))
-    {
-        try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &.{}, "Forbidden host", false);
         return;
     }
 
@@ -793,7 +851,7 @@ fn handleRequest(
                 return;
             };
             const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "");
-            try sendResponse(allocator, writer, req, 200, "OK", "text/html; charset=utf-8", &web_security_headers, html, false);
+            try sendResponse(allocator, writer, req, 200, "OK", "text/html; charset=utf-8", &authorize_security_headers, html, false);
             return;
         }
         if (std.mem.eql(u8, req.method, "POST")) {
@@ -802,12 +860,27 @@ fn handleRequest(
                 try sendResponse(allocator, writer, req, 429, "Too Many Requests", "text/plain", &.{}, "Too many attempts", false);
                 return;
             }
-            const txn = (try formGet(allocator, req.body, "txn")) orelse "";
-            const pw = (try formGet(allocator, req.body, "password")) orelse "";
-            const redirect = oauth.approve(allocator, txn, pw) catch {
-                throttle.fail(client_key);
-                const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "Invalid owner password.");
-                try sendResponse(allocator, writer, req, 403, "Forbidden", "text/html; charset=utf-8", &web_security_headers, html, false);
+            const txn_raw = (try formGet(allocator, req.body, "txn")) orelse "";
+            const pw_raw = (try formGet(allocator, req.body, "password")) orelse "";
+            const txn = std.mem.trim(u8, txn_raw, " \t\r\n");
+            const pw = std.mem.trim(u8, pw_raw, " \t\r\n");
+            const redirect = oauth.approve(allocator, txn, pw) catch |err| {
+                std.debug.print("extra-hands: authorize failed | err={s} | txn_len={d} | pw_len={d}\n", .{ @errorName(err), txn.len, pw.len });
+                switch (err) {
+                    error.InvalidOwnerPassword => {
+                        throttle.fail(client_key);
+                        const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "Invalid owner password.");
+                        try sendResponse(allocator, writer, req, 403, "Forbidden", "text/html; charset=utf-8", &authorize_security_headers, html, false);
+                    },
+                    error.TransactionNotFound => {
+                        const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "Authorization request expired or was already used. Please restart the connection from your MCP client.");
+                        try sendResponse(allocator, writer, req, 400, "Bad Request", "text/html; charset=utf-8", &authorize_security_headers, html, false);
+                    },
+                    else => {
+                        const html = try oauth_mod.Provider.approvalPageHtml(allocator, txn, "Authorization failed. Please try again.");
+                        try sendResponse(allocator, writer, req, 500, "Internal Server Error", "text/html; charset=utf-8", &authorize_security_headers, html, false);
+                    },
+                }
                 return;
             };
             throttle.clear(client_key);
@@ -1047,6 +1120,23 @@ fn handleRequest(
     try sendResponse(allocator, writer, req, 404, "Not Found", "text/plain", &.{}, "Not Found", false);
 }
 
+test "readRequest keeps the body buffered and parses headers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const raw =
+        "POST /mcp HTTP/1.1\r\n" ++
+        "Host: 127.0.0.1:7676\r\n" ++
+        "Content-Length: 4\r\n" ++
+        "\r\n" ++
+        "test";
+    var reader = Io.Reader.fixed(raw);
+    const req = (try readRequest(a, &reader)).?;
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expectEqualStrings("/mcp", req.path);
+    try std.testing.expectEqualStrings("test", req.body);
+}
+
 test "hostAllowed accepts loopback and exact public host" {
     try std.testing.expect(hostAllowed("127.0.0.1:7676", null));
     try std.testing.expect(hostAllowed("localhost:7676", null));
@@ -1054,4 +1144,60 @@ test "hostAllowed accepts loopback and exact public host" {
     try std.testing.expect(hostAllowed("space.example.com", "https://space.example.com"));
     try std.testing.expect(hostAllowed("space.example.com:443", "https://space.example.com"));
     try std.testing.expect(!hostAllowed("other.example.com", "https://space.example.com"));
+}
+
+test "foreignOrigin normalizes default ports and matches public URL" {
+    const origin_pub = [_]Header{.{ .name = "origin", .value = "https://show.example.com" }};
+    const origin_pub_443 = [_]Header{.{ .name = "origin", .value = "https://show.example.com:443" }};
+    const host_loop = [_]Header{.{ .name = "host", .value = "127.0.0.1:7678" }};
+    const host_pub = [_]Header{.{ .name = "host", .value = "show.example.com" }};
+    const host_evil = [_]Header{.{ .name = "host", .value = "evil.example.com" }};
+    const origin_evil = [_]Header{.{ .name = "origin", .value = "https://evil.example.com" }};
+
+    const r_tunnel = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &host_loop, .body = "" };
+    var headers_both: [2]Header = .{ host_loop[0], origin_pub[0] };
+    const r_both = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_both, .body = "" };
+    try std.testing.expect(!foreignOrigin(r_tunnel, "https://show.example.com"));
+    try std.testing.expect(!foreignOrigin(r_both, "https://show.example.com"));
+    headers_both[1] = origin_pub_443[0];
+    try std.testing.expect(!foreignOrigin(r_both, "https://show.example.com"));
+
+    const r_no_public = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_both, .body = "" };
+    try std.testing.expect(foreignOrigin(r_no_public, null));
+
+    var headers_same: [2]Header = .{ host_pub[0], origin_pub[0] };
+    const r_same = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_same, .body = "" };
+    try std.testing.expect(!foreignOrigin(r_same, null));
+
+    var headers_evil: [2]Header = .{ host_pub[0], origin_evil[0] };
+    const r_evil = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_evil, .body = "" };
+    try std.testing.expect(foreignOrigin(r_evil, "https://show.example.com"));
+    headers_evil[0] = host_evil[0];
+    headers_evil[1].value = "https://other.example.com";
+    try std.testing.expect(foreignOrigin(r_evil, "https://show.example.com"));
+
+    // Loopback aliases on the same port (127.0.0.1 vs localhost)
+    var headers_loop: [2]Header = .{
+        .{ .name = "host", .value = "127.0.0.1:7678" },
+        .{ .name = "origin", .value = "http://localhost:7678" },
+    };
+    const r_loop = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_loop, .body = "" };
+    try std.testing.expect(!foreignOrigin(r_loop, null));
+
+    // Loopback different port still rejected
+    headers_loop[1].value = "http://localhost:9999";
+    try std.testing.expect(foreignOrigin(r_loop, null));
+
+    // Exact same local origin & host
+    headers_loop[1].value = "http://127.0.0.1:7678";
+    try std.testing.expect(!foreignOrigin(r_loop, null));
+
+    // X-Forwarded-Host match when public_base_url is unset
+    var headers_xfh: [3]Header = .{
+        .{ .name = "host", .value = "127.0.0.1:7678" },
+        .{ .name = "origin", .value = "https://show.example.com" },
+        .{ .name = "x-forwarded-host", .value = "show.example.com" },
+    };
+    const r_xfh = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_xfh, .body = "" };
+    try std.testing.expect(!foreignOrigin(r_xfh, null));
 }

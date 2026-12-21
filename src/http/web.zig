@@ -980,7 +980,7 @@ pub fn dashboardHtml(
 pub const security_headers = [_]struct { name: []const u8, value: []const u8 }{
     .{ .name = "X-Frame-Options", .value = "DENY" },
     .{ .name = "X-Content-Type-Options", .value = "nosniff" },
-    .{ .name = "Referrer-Policy", .value = "no-referrer" },
+    .{ .name = "Referrer-Policy", .value = "same-origin" },
     .{ .name = "Cache-Control", .value = "no-store" },
     .{ .name = "Content-Security-Policy", .value = "default-src 'none'; img-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" },
 };
@@ -1013,4 +1013,9 @@ test "escape and security headers" {
         if (std.mem.eql(u8, h.name, "Content-Security-Policy") and std.mem.indexOf(u8, h.value, "connect-src 'self'") != null) csp_connect = true;
     }
     try std.testing.expect(csp_connect);
+    var ref_same_origin = false;
+    for (security_headers) |h| {
+        if (std.mem.eql(u8, h.name, "Referrer-Policy") and std.mem.eql(u8, h.value, "same-origin")) ref_same_origin = true;
+    }
+    try std.testing.expect(ref_same_origin);
 }

@@ -11,6 +11,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            // std.posix.system.getpid() is only available when libc is linked on some targets.
+            .link_libc = true,
         }),
     });
     exe.root_module.addImport("regex", regex_dep.module("regex"));
@@ -33,6 +35,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/codemode/tests.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     codemode_test_mod.addImport("regex", regex_dep.module("regex"));
     const codemode_tests = b.addTest(.{ .root_module = codemode_test_mod });

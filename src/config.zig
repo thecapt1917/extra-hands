@@ -238,18 +238,19 @@ fn applyDotEnvFile(allocator: std.mem.Allocator, io: Io, env: *const std.process
 }
 
 fn applyProcessEnvOverrides(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, cfg: *Config) !void {
-    const keys = [_][]const u8{
-        "EXTRA_HANDS_CONNECT",
-        "EXTRA_HANDS_PORT",
-        "EXTRA_HANDS_LISTEN_HOST",
-        "EXTRA_HANDS_PUBLIC_URL",
-        "EXTRA_HANDS_WORKSPACE",
-        "EXTRA_HANDS_HOLD_MS",
-        "EXTRA_HANDS_OAUTH_HOSTS",
+    const EnvKey = struct { canonical: []const u8, names: []const []const u8 };
+    const keys = [_]EnvKey{
+        .{ .canonical = "EXTRA_HANDS_CONNECT", .names = &.{ "EXTRA_HANDS_CONNECT", "GEMINI_HANDS_CONNECT" } },
+        .{ .canonical = "EXTRA_HANDS_PORT", .names = &.{ "EXTRA_HANDS_PORT", "GEMINI_HANDS_PORT" } },
+        .{ .canonical = "EXTRA_HANDS_LISTEN_HOST", .names = &.{ "EXTRA_HANDS_LISTEN_HOST", "GEMINI_HANDS_LISTEN_HOST" } },
+        .{ .canonical = "EXTRA_HANDS_PUBLIC_URL", .names = &.{ "EXTRA_HANDS_PUBLIC_URL", "GEMINI_HANDS_PUBLIC_URL", "PUBLIC_URL", "PUBLIC_BASE_URL" } },
+        .{ .canonical = "EXTRA_HANDS_WORKSPACE", .names = &.{ "EXTRA_HANDS_WORKSPACE", "GEMINI_HANDS_WORKSPACE" } },
+        .{ .canonical = "EXTRA_HANDS_HOLD_MS", .names = &.{ "EXTRA_HANDS_HOLD_MS", "GEMINI_HANDS_HOLD_MS" } },
+        .{ .canonical = "EXTRA_HANDS_OAUTH_HOSTS", .names = &.{ "EXTRA_HANDS_OAUTH_HOSTS", "GEMINI_HANDS_OAUTH_HOSTS", "OAUTH_ALLOWED_HOSTS" } },
     };
     for (keys) |k| {
-        if (env.get(k)) |v| {
-            try applyEnvPair(allocator, env, cfg, k, v);
+        if (getEnvAny(env, k.names)) |v| {
+            try applyEnvPair(allocator, env, cfg, k.canonical, v);
         }
     }
 }
@@ -487,4 +488,17 @@ test "applyDotEnv parses comments, quotes, export, and CRLF" {
     // Bare generic keys in .env are ignored; empty EXTRA_HANDS_PUBLIC_URL clears it.
     try applyDotEnv(a, &env, &cfg, "EXTRA_HANDS_PUBLIC_URL=\n");
     try std.testing.expect(cfg.public_base_url == null);
+}
+
+test "process env accepts legacy GEMINI_HANDS and PUBLIC_URL aliases" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("GEMINI_HANDS_PORT", "7900");
+    try env.put("PUBLIC_URL", "https://legacy.example.com/");
+    var cfg = try defaults(a, &env);
+    try applyProcessEnvOverrides(a, &env, &cfg);
+    try std.testing.expectEqual(@as(u16, 7900), cfg.listen_port);
+    try std.testing.expectEqualStrings("https://legacy.example.com", cfg.public_base_url.?);
 }

@@ -226,8 +226,8 @@ fn runDoctor(allocator: std.mem.Allocator, io: Io, env: *const std.process.Envir
 
     const report = try std.fmt.allocPrint(
         allocator,
-        "extra-hands {s}\nconfig:    {s}\nmode:      {s}\nworkspace: {s}\nmcp url:   {s}\ncodemode:  {}\nserver:    {s}\n",
-        .{ version.version, cfg_path, cfg.connect.str(), cfg.workspace, mcp_url, code.available(), status_line },
+        "extra-hands {s}\nconfig:    {s}\nmode:      {s}\nworkspace: {s}\npublic url: {s}\nmcp url:   {s}\ncodemode:  {}\nserver:    {s}\n",
+        .{ version.version, cfg_path, cfg.connect.str(), cfg.workspace, cfg.public_base_url orelse "", mcp_url, code.available(), status_line },
     );
     try writeStdout(io, report);
 }

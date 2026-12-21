@@ -306,6 +306,8 @@ pub fn parseJsonWithEnv(allocator: std.mem.Allocator, bytes: []const u8, env_opt
             if (headers.len > 0) allocator.free(headers);
         }
 
+        const enabled: bool = if (obj.get("enabled")) |ev| (if (ev == .bool) ev.bool else return error.InvalidConfig) else true;
+
         switch (transport) {
             .stdio => {
                 if (obj.get("url") != null) return error.InvalidConfig;
@@ -321,11 +323,10 @@ pub fn parseJsonWithEnv(allocator: std.mem.Allocator, bytes: []const u8, env_opt
                 if (url_v != .string or url_v.string.len == 0) return error.InvalidUrl;
                 try validateRemoteUrl(url_v.string, allow_insecure_http);
                 spec_url = try allocator.dupe(u8, url_v.string);
-                headers = try dupHeaders(allocator, obj.get("headers"), env_opt);
+                headers = if (enabled) try dupHeaders(allocator, obj.get("headers"), env_opt) else &.{};
             },
         }
 
-        const enabled: bool = if (obj.get("enabled")) |ev| (if (ev == .bool) ev.bool else return error.InvalidConfig) else true;
         const timeout_ms: u32 = if (obj.get("timeout_ms")) |tv| switch (tv) {
             .integer => |n| clampTimeoutMs(n),
             else => return error.InvalidConfig,
@@ -477,4 +478,27 @@ test "parseJson accepts mcpServers fallback key" {
     try std.testing.expectEqual(@as(usize, 1), cfg.servers.len);
     try std.testing.expectEqualStrings("demo", cfg.servers[0].name);
     try std.testing.expectEqualStrings("python", cfg.servers[0].command);
+}
+
+test "parseJsonWithEnv skips header env expansion for disabled server" {
+    const a = std.testing.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    const raw =
+        \\{"servers":{"active":{"transport":"stdio","command":"python","args":["srv.py"],"enabled":true},"disabled_remote":{"transport":"streamable-http","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer ${UNSET_DISABLED_TOKEN}"},"enabled":false}}}
+    ;
+    var cfg = try parseJsonWithEnv(a, raw, &env);
+    defer cfg.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), cfg.servers.len);
+
+    var saw_disabled = false;
+    for (cfg.servers) |s| {
+        if (std.mem.eql(u8, s.name, "disabled_remote")) {
+            try std.testing.expect(!s.enabled);
+            try std.testing.expectEqual(@as(usize, 0), s.headers.len);
+            saw_disabled = true;
+        }
+    }
+    try std.testing.expect(saw_disabled);
 }

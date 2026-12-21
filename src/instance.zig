@@ -20,7 +20,7 @@ fn currentPid() u32 {
     if (builtin.os.tag == .windows) {
         return std.os.windows.GetCurrentProcessId();
     }
-    return @intCast(std.posix.system.getpid());
+    return @intCast(std.c.getpid());
 }
 
 pub fn lockPath(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
@@ -117,7 +117,8 @@ pub fn isAlive(allocator: std.mem.Allocator, io: Io, pid: u32) bool {
         defer allocator.free(res.stderr);
         return containsAsciiToken(res.stdout, filter["PID eq ".len..]);
     }
-    std.posix.kill(@intCast(pid), 0) catch |err| switch (err) {
+    const null_signal: std.posix.SIG = @enumFromInt(0);
+    std.posix.kill(@intCast(pid), null_signal) catch |err| switch (err) {
         error.PermissionDenied => return true,
         else => return false,
     };
