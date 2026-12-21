@@ -201,6 +201,10 @@ pub const Provider = struct {
         if (std.ascii.eqlIgnoreCase(host, "claude.ai") and std.mem.eql(u8, path, "/api/mcp/auth_callback")) {
             return true;
         }
+        // Muse (Meta AI) built-in redirect.
+        if (std.ascii.eqlIgnoreCase(host, "agent.meta.ai") and std.mem.eql(u8, path, "/api/hatch/oauth/callback")) {
+            return true;
+        }
         // User-configured oauthAllowedHosts (host, host/path, host/path/).
         for (self.extra_redirects) |entry| {
             if (std.mem.indexOfScalar(u8, entry, '/')) |slash| {
@@ -749,6 +753,8 @@ test "PKCE S256 and redirect allowlist" {
         .state_path = "",
     };
     try std.testing.expect(p.redirectAllowed("https://claude.ai/api/mcp/auth_callback"));
+    try std.testing.expect(p.redirectAllowed("https://agent.meta.ai/api/hatch/oauth/callback"));
+    try std.testing.expect(!p.redirectAllowed("https://agent.meta.ai/other"));
     try std.testing.expect(p.redirectAllowed("https://chatgpt.com/connector_platform_oauth_redirect"));
     try std.testing.expect(p.redirectAllowed("https://oauth-redirect.googleusercontent.com/r/abc"));
     try std.testing.expect(p.redirectAllowed("http://127.0.0.1:9999/cb"));
