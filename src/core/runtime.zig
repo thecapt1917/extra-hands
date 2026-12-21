@@ -14,7 +14,10 @@ pub const max_plan_steps: usize = 25;
 pub const max_plan_findings: usize = 25;
 
 pub const approval_ttl_seconds: i64 = 300;
+pub const approval_wait_ms: u64 = 45_000;
 pub const max_approvals: usize = 128;
+
+pub const ApprovalOutcome = enum { approved, denied, timeout };
 
 pub const Approval = struct {
     id: []const u8,
@@ -63,6 +66,7 @@ pub const Runtime = struct {
     sandbox_mode: sandbox_mod.Mode = .none,
     audit: audit_mod.AuditLog,
     mutex: std.Io.Mutex = .init,
+    approval_cond: std.Io.Condition = .init,
     claims: std.ArrayList(Claim) = .empty,
     memories: std.ArrayList(MemEntry) = .empty,
     plans: std.ArrayList(Plan) = .empty,
@@ -575,21 +579,69 @@ pub const Runtime = struct {
     }
 
     pub fn decideApproval(self: *Runtime, id: []const u8, approve: bool) bool {
+        var found = false;
+        {
+            self.lock();
+            defer self.unlock();
+            self.pruneApprovalsLocked();
+            for (self.approvals.items, 0..) |item, idx| {
+                if (!std.mem.eql(u8, item.id, id)) continue;
+                if (approve) {
+                    self.approvals.items[idx].approved = true;
+                    self.approvals.items[idx].expires_at = self.nowSec() + approval_ttl_seconds;
+                } else {
+                    const old = self.approvals.orderedRemove(idx);
+                    self.freeApproval(old);
+                }
+                found = true;
+                break;
+            }
+        }
+        if (found) self.approval_cond.broadcast(self.io);
+        return found;
+    }
+
+    pub fn waitApproval(self: *Runtime, id: []const u8, wait_ms: u64) ApprovalOutcome {
+        const deadline: Io.Timeout = .{
+            .deadline = Io.Clock.Timestamp.fromNow(self.io, .{
+                .raw = Io.Duration.fromMilliseconds(@intCast(wait_ms)),
+                .clock = .awake,
+            }),
+        };
         self.lock();
         defer self.unlock();
-        self.pruneApprovalsLocked();
-        for (self.approvals.items, 0..) |item, idx| {
-            if (!std.mem.eql(u8, item.id, id)) continue;
-            if (approve) {
-                self.approvals.items[idx].approved = true;
-                self.approvals.items[idx].expires_at = self.nowSec() + approval_ttl_seconds;
-            } else {
+        while (true) {
+            self.pruneApprovalsLocked();
+            var found_idx: ?usize = null;
+            for (self.approvals.items, 0..) |item, idx| {
+                if (std.mem.eql(u8, item.id, id)) {
+                    found_idx = idx;
+                    break;
+                }
+            }
+            const idx = found_idx orelse return .denied;
+            if (self.approvals.items[idx].approved) {
                 const old = self.approvals.orderedRemove(idx);
                 self.freeApproval(old);
+                return .approved;
             }
-            return true;
+            self.approval_cond.waitTimeout(self.io, &self.mutex, deadline) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {
+                    self.pruneApprovalsLocked();
+                    for (self.approvals.items, 0..) |item, i| {
+                        if (std.mem.eql(u8, item.id, id)) {
+                            if (item.approved) {
+                                const old = self.approvals.orderedRemove(i);
+                                self.freeApproval(old);
+                                return .approved;
+                            }
+                            return .timeout;
+                        }
+                    }
+                    return .denied;
+                },
+            };
         }
-        return false;
     }
 };
 
@@ -704,4 +756,58 @@ test "approval store dedupes, approves, consumes once and caps" {
         a.free(pending);
     }
     try std.testing.expect(pending.len <= max_approvals);
+}
+
+test "waitApproval handles approved, denied, and timeout outcomes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var rt = Runtime{
+        .allocator = a,
+        .io = io,
+        .env = &env,
+        .cfg = .{ .workspace = "." },
+        .workspace = try a.dupe(u8, "."),
+        .home = try a.dupe(u8, "."),
+        .audit = audit_mod.AuditLog.init(a, io, null),
+    };
+    defer rt.deinit();
+
+    // Timeout keeps pending entry alive for manual retry.
+    const ap_t = try rt.requestApproval("s1", "del a.tmp", "Windows file delete command");
+    defer {
+        a.free(ap_t.id);
+        a.free(ap_t.session);
+        a.free(ap_t.command);
+        a.free(ap_t.reason);
+        a.free(ap_t.created);
+    }
+    try std.testing.expectEqual(ApprovalOutcome.timeout, rt.waitApproval(ap_t.id, 40));
+
+    const Decider = struct {
+        fn run(r: *Runtime, id: []const u8, approve: bool) void {
+            r.io.sleep(Io.Duration.fromMilliseconds(20), .awake) catch {};
+            _ = r.decideApproval(id, approve);
+        }
+    };
+
+    // Approved from another thread wakes waitApproval and consumes entry once.
+    const t_ok = try std.Thread.spawn(.{}, Decider.run, .{ &rt, ap_t.id, true });
+    try std.testing.expectEqual(ApprovalOutcome.approved, rt.waitApproval(ap_t.id, 2_000));
+    t_ok.join();
+    try std.testing.expect(!rt.consumeApproval("s1", "del a.tmp"));
+
+    // Denied from another thread wakes waitApproval with .denied.
+    const ap_d = try rt.requestApproval("s1", "del b.tmp", "Windows file delete command");
+    defer {
+        a.free(ap_d.id);
+        a.free(ap_d.session);
+        a.free(ap_d.command);
+        a.free(ap_d.reason);
+        a.free(ap_d.created);
+    }
+    const t_no = try std.Thread.spawn(.{}, Decider.run, .{ &rt, ap_d.id, false });
+    try std.testing.expectEqual(ApprovalOutcome.denied, rt.waitApproval(ap_d.id, 2_000));
+    t_no.join();
 }

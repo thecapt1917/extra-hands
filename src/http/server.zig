@@ -1035,7 +1035,9 @@ fn handleRequest(
         }
         const approve = std.mem.eql(u8, req.path, "/web/approve");
         const id = (try formGet(allocator, req.body, "approval_id")) orelse "";
-        _ = rt.decideApproval(id, approve);
+        if (!rt.decideApproval(id, approve)) {
+            std.debug.print("extra-hands: approval decision ignored (not found or expired) | id={s} | approve={}\n", .{ id, approve });
+        }
         try sendResponse(allocator, writer, req, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
         return;
     }

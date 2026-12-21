@@ -296,24 +296,37 @@ fn dispatch(
             wait_ms_opt = if (wv.integer > 10_000) 10_000 else @intCast(wv.integer);
         }
         const is_daemon = getBool(obj, "IsDaemon");
-        const confirm = getBool(obj, "Confirm");
+        var effective_confirm = getBool(obj, "Confirm");
         const hold_ms = shell_mod.effectiveHoldMs(wait_ms_opt, is_daemon, rt.cfg.hold_ms);
         if (!rt.yolo and !sandbox_active and rt.webApprovalRequired()) {
             if (guard_mod.destructiveReason(cmd)) |reason| {
-                if (!(confirm and rt.consumeApproval(session_id, cmd))) {
+                if (!(effective_confirm and rt.consumeApproval(session_id, cmd))) {
                     const approval = try rt.requestApproval(session_id, cmd, reason);
-                    const u = try rt.webApprovalUrl(allocator);
-                    const where = if (u.len > 0) u else "/web/";
-                    const msg = try std.fmt.allocPrint(
-                        allocator,
-                        "Refused a destructive command ({s}). The owner must approve request {s} on the audit page ({s}), then retry the same command with Confirm set to true. Command: {s}",
-                        .{ reason, approval.id, where, cmd },
-                    );
-                    return .{ .text = msg, .is_error = true };
+                    switch (rt.waitApproval(approval.id, runtime_mod.approval_wait_ms)) {
+                        .approved => effective_confirm = true,
+                        .denied => {
+                            const msg = try std.fmt.allocPrint(
+                                allocator,
+                                "Owner denied destructive command request {s} ({s}). Command was not executed: {s}",
+                                .{ approval.id, reason, cmd },
+                            );
+                            return .{ .text = msg, .is_error = true };
+                        },
+                        .timeout => {
+                            const u = try rt.webApprovalUrl(allocator);
+                            const where = if (u.len > 0) u else "/web/";
+                            const msg = try std.fmt.allocPrint(
+                                allocator,
+                                "Refused a destructive command ({s}). Timed out waiting for owner approval of request {s} on the audit page ({s}). Approve it there, then retry the same command with Confirm set to true. Command: {s}",
+                                .{ reason, approval.id, where, cmd },
+                            );
+                            return .{ .text = msg, .is_error = true };
+                        },
+                    }
                 }
             }
         }
-        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, confirm, rt.yolo, sandbox_active, temp_dir) };
+        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, effective_confirm, rt.yolo, sandbox_active, temp_dir) };
     }
     if (std.mem.eql(u8, tool_name, "manage_task")) {
         const action = getString(obj, "Action") orelse return error.MissingAction;
