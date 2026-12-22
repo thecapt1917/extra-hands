@@ -34,11 +34,11 @@ jobs:
             target: aarch64-linux
             artifact: extra-hands-linux-aarch64
             native: false
-          - os: macos-latest
+          - os: ubuntu-latest
             target: aarch64-macos
             artifact: extra-hands-macos-arm64
-            native: true
-          - os: macos-latest
+            native: false
+          - os: ubuntu-latest
             target: x86_64-macos
             artifact: extra-hands-macos-amd64
             native: false
