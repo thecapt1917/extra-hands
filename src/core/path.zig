@@ -141,29 +141,45 @@ pub fn ensureAllowed(
 
 test "within and sensitive path checks" {
     const a = std.testing.allocator;
-    try std.testing.expect(try within(a, "D:\\proj\\src\\main.zig", "D:\\proj"));
-    try std.testing.expect(try within(a, "D:\\proj", "D:\\proj"));
-    try std.testing.expect(!(try within(a, "D:\\proj2\\a.zig", "D:\\proj")));
-    try std.testing.expect(try isSensitive(a, "C:\\Users\\me\\.ssh\\id_ed25519", "C:\\Users\\me"));
-    try std.testing.expect(try isSensitive(a, "C:\\Users\\me\\.extra-hands\\auth.json", "C:\\Users\\me"));
-    try std.testing.expect(!(try isSensitive(a, "C:\\Users\\me\\code\\main.zig", "C:\\Users\\me")));
+    const is_win = builtin.os.tag == .windows;
+    const root = if (is_win) "D:\\proj" else "/proj";
+    const nested = if (is_win) "D:\\proj\\src\\main.zig" else "/proj/src/main.zig";
+    const sibling = if (is_win) "D:\\proj2\\a.zig" else "/proj2/a.zig";
+    const home = if (is_win) "C:\\Users\\me" else "/home/me";
+    const ssh = if (is_win) "C:\\Users\\me\\.ssh\\id_ed25519" else "/home/me/.ssh/id_ed25519";
+    const auth = if (is_win) "C:\\Users\\me\\.extra-hands\\auth.json" else "/home/me/.extra-hands/auth.json";
+    const safe = if (is_win) "C:\\Users\\me\\code\\main.zig" else "/home/me/code/main.zig";
+
+    try std.testing.expect(try within(a, nested, root));
+    try std.testing.expect(try within(a, root, root));
+    try std.testing.expect(!(try within(a, sibling, root)));
+    try std.testing.expect(try isSensitive(a, ssh, home));
+    try std.testing.expect(try isSensitive(a, auth, home));
+    try std.testing.expect(!(try isSensitive(a, safe, home)));
 }
 
 test "ensureAllowedWithOptions enforces sensitive paths even when allow_outside is true" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+    const is_win = builtin.os.tag == .windows;
+    const ws = if (is_win) "D:\\proj" else "/proj";
+    const outside = if (is_win) "D:\\other\\file.txt" else "/other/file.txt";
+    const home = if (is_win) "C:\\Users\\me" else "/home/me";
+    const ssh = if (is_win) "C:\\Users\\me\\.ssh\\id_rsa" else "/home/me/.ssh/id_rsa";
+    const auth = if (is_win) "C:\\Users\\me\\.extra-hands\\auth.json" else "/home/me/.extra-hands/auth.json";
+
     try std.testing.expectError(
         error.OutsideWorkspace,
-        ensureAllowedWithOptions(a, io, "D:\\other\\file.txt", "D:\\proj", "C:\\Users\\me", false),
+        ensureAllowedWithOptions(a, io, outside, ws, home, false),
     );
-    const ok = try ensureAllowedWithOptions(a, io, "D:\\other\\file.txt", "D:\\proj", "C:\\Users\\me", true);
+    const ok = try ensureAllowedWithOptions(a, io, outside, ws, home, true);
     defer a.free(ok);
     try std.testing.expectError(
         error.SensitivePath,
-        ensureAllowedWithOptions(a, io, "C:\\Users\\me\\.ssh\\id_rsa", "D:\\proj", "C:\\Users\\me", true),
+        ensureAllowedWithOptions(a, io, ssh, ws, home, true),
     );
     try std.testing.expectError(
         error.SensitivePath,
-        ensureAllowedWithOptions(a, io, "C:\\Users\\me\\.extra-hands\\auth.json", "D:\\proj", "C:\\Users\\me", true),
+        ensureAllowedWithOptions(a, io, auth, ws, home, true),
     );
 }
