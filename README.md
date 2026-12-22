@@ -34,7 +34,7 @@ extra-hands stdio [flags]       Run MCP server over stdio
 extra-hands stop                Stop running HTTP server (from http.json)
 extra-hands doctor | status     Inspect config, URL, Code Mode, and running server
 extra-hands config [show|path|set <key=value ...>]
-extra-hands init --connect <local|tailscale|cloudflare|public> [--port N] [--workspace PATH] [--public-url URL] [--hold-ms N]
+extra-hands init [--port N] [--workspace PATH] [--public-url URL] [--hold-ms N] [--outside-read]
 extra-hands url                 Print MCP URL
 extra-hands password            Print owner password
 extra-hands version             Print version

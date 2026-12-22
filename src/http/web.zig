@@ -1115,3 +1115,50 @@ test "escape and security headers" {
     try std.testing.expect(std.mem.indexOf(u8, local_only, "http://localhost:7676/web/") != null);
     try std.testing.expect(std.mem.indexOf(u8, local_only, "Open Local Dashboard") != null);
 }
+
+test "dashboardHtml keeps a single pane-main and pane-rail with approvals and session rules" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var rt = runtime_mod.Runtime{
+        .allocator = a,
+        .io = io,
+        .env = &env,
+        .cfg = .{ .workspace = "." },
+        .workspace = try a.dupe(u8, "."),
+        .home = try a.dupe(u8, "."),
+        .audit = audit_mod.AuditLog.init(a, io, null),
+    };
+    defer rt.deinit();
+    var tasks = shell_mod.TaskManager.init(a, io);
+    defer tasks.deinit();
+
+    const ap = try rt.requestApproval("s1", "del a.tmp", "Windows file delete command");
+    defer {
+        a.free(ap.id);
+        a.free(ap.session);
+        a.free(ap.command);
+        a.free(ap.reason);
+        a.free(ap.created);
+    }
+    const ap2 = try rt.requestApproval("s2", "del b.tmp", "Windows file delete command");
+    defer {
+        a.free(ap2.id);
+        a.free(ap2.session);
+        a.free(ap2.command);
+        a.free(ap2.reason);
+        a.free(ap2.created);
+    }
+    try std.testing.expect(rt.decideApprovalForSession(ap2.id));
+
+    var req_arena = std.heap.ArenaAllocator.init(a);
+    defer req_arena.deinit();
+    const html = try dashboardHtml(req_arena.allocator(), &rt, &tasks, null, "csrf-tok", &.{});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, html, "class=\"pane-main\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, html, "class=\"pane-rail\""));
+    try std.testing.expect(std.mem.indexOf(u8, html, "id=\"approvals\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "id=\"session-rules\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "id=\"audit\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "class=\"card\"") == null);
+}

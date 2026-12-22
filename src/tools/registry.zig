@@ -355,7 +355,7 @@ fn dispatch(
         }
         if (std.mem.eql(u8, action, "get")) {
             const key = getString(obj, "Key") orelse return error.MissingKey;
-            if (rt.memGet(session_id, key)) |v| return .{ .text = v };
+            if (try rt.memGet(allocator, session_id, key)) |v| return .{ .text = v };
             return .{ .text = try std.fmt.allocPrint(allocator, "Key \"{s}\" not found.", .{key}) };
         }
         if (std.mem.eql(u8, action, "delete")) {
@@ -466,8 +466,12 @@ fn startsWithPathPrefix(path: []const u8, prefix: []const u8) bool {
 pub fn commandStaysInWorkspace(workspace: []const u8, cmd: []const u8) bool {
     if (std.mem.indexOf(u8, cmd, "\\\\") != null) return false;
     if (std.mem.indexOfScalar(u8, cmd, '~') != null) return false;
+    // Reject variable expansion (%VAR%, !VAR!) and directory changes (cd/pushd)
+    // so relative commands cannot be redirected outside workspace.
+    if (std.mem.indexOfScalar(u8, cmd, '%') != null) return false;
+    if (std.mem.indexOfScalar(u8, cmd, '!') != null) return false;
 
-    const blocked_vars = [_][]const u8{ "%userprofile%", "%appdata%", "%localappdata%", "%temp%", "%tmp%", "$home" };
+    const blocked_vars = [_][]const u8{ "$home", "$env:", "cd ", "cd\t", "pushd ", "pushd\t" };
     var lower_buf: [1024]u8 = undefined;
     if (cmd.len <= lower_buf.len) {
         for (cmd, 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
@@ -518,4 +522,6 @@ test "commandStaysInWorkspace allows workspace paths and rejects escapes" {
     try std.testing.expect(!commandStaysInWorkspace(ws, "del %USERPROFILE%\\a.txt"));
     try std.testing.expect(!commandStaysInWorkspace(ws, "rm -rf ~/Downloads"));
     try std.testing.expect(!commandStaysInWorkspace(ws, "del \\\\server\\share\\a.txt"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "cd /d C:\\other && del *.txt"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "del %SystemDrive%\\a.txt"));
 }

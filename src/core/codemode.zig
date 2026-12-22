@@ -708,7 +708,8 @@ pub const Manager = struct {
                     };
                     try resp.appendSlice(allocator, "\"value\":\"\",\"found\":true,\"error\":\"\"}\n");
                 } else if (std.mem.eql(u8, op, "get")) {
-                    if (rt.memGet(session_id, key)) |raw_json| {
+                    if (try rt.memGet(allocator, session_id, key)) |raw_json| {
+                        defer allocator.free(raw_json);
                         try resp.appendSlice(allocator, "\"value\":");
                         try config.appendJsonString(allocator, &resp, raw_json);
                         try resp.appendSlice(allocator, ",\"found\":true,\"error\":\"\"}\n");
@@ -716,7 +717,10 @@ pub const Manager = struct {
                         try resp.appendSlice(allocator, "\"value\":\"\",\"found\":false,\"error\":\"\"}\n");
                     }
                 } else if (std.mem.eql(u8, op, "has")) {
-                    const exists = rt.memGet(session_id, key) != null;
+                    const exists = if (try rt.memGet(allocator, session_id, key)) |v| blk: {
+                        allocator.free(v);
+                        break :blk true;
+                    } else false;
                     try resp.appendSlice(allocator, if (exists) "\"value\":\"\",\"found\":true,\"error\":\"\"}\n" else "\"value\":\"\",\"found\":false,\"error\":\"\"}\n");
                 } else if (std.mem.eql(u8, op, "delete")) {
                     const deleted = rt.memDelete(session_id, key);

@@ -12,6 +12,10 @@ pub const mem_expiry_seconds: i64 = 2 * 60 * 60;
 
 pub const max_plan_steps: usize = 25;
 pub const max_plan_findings: usize = 25;
+pub const max_plans: usize = 128;
+pub const max_claims: usize = 512;
+pub const claim_expiry_seconds: i64 = 2 * 60 * 60;
+pub const max_session_allows: usize = 128;
 
 pub const approval_ttl_seconds: i64 = 300;
 pub const approval_wait_ms: u64 = 45_000;
@@ -37,6 +41,7 @@ pub const Approval = struct {
 pub const Claim = struct {
     path: []const u8,
     owner: []const u8,
+    updated_at: i64 = 0,
 };
 
 pub const MemEntry = struct {
@@ -176,17 +181,35 @@ pub const Runtime = struct {
     pub fn ensureClaim(self: *Runtime, owner: []const u8, canon_path: []const u8) !void {
         self.lock();
         defer self.unlock();
-        for (self.claims.items) |c| {
+        const now = self.nowSec();
+        var ci: usize = 0;
+        while (ci < self.claims.items.len) {
+            if (self.claims.items[ci].updated_at > 0 and now - self.claims.items[ci].updated_at > claim_expiry_seconds) {
+                const old = self.claims.orderedRemove(ci);
+                self.allocator.free(old.path);
+                self.allocator.free(old.owner);
+            } else {
+                ci += 1;
+            }
+        }
+        for (self.claims.items, 0..) |c, idx| {
             if (try path_mod.within(self.allocator, canon_path, c.path) or try path_mod.within(self.allocator, c.path, canon_path)) {
                 if (!std.mem.eql(u8, c.owner, owner)) {
                     return error.PathClaimedByOtherSession;
                 }
+                self.claims.items[idx].updated_at = now;
                 return;
             }
+        }
+        while (self.claims.items.len >= max_claims) {
+            const old = self.claims.orderedRemove(0);
+            self.allocator.free(old.path);
+            self.allocator.free(old.owner);
         }
         try self.claims.append(self.allocator, .{
             .path = try self.allocator.dupe(u8, canon_path),
             .owner = try self.allocator.dupe(u8, owner),
+            .updated_at = now,
         });
     }
 
@@ -261,13 +284,13 @@ pub const Runtime = struct {
         return raw.len;
     }
 
-    pub fn memGet(self: *Runtime, scope: []const u8, key: []const u8) ?[]const u8 {
+    pub fn memGet(self: *Runtime, allocator: std.mem.Allocator, scope: []const u8, key: []const u8) !?[]u8 {
         self.lock();
         defer self.unlock();
         self.pruneExpiredMemory();
         for (self.memories.items) |m| {
             if (std.mem.eql(u8, m.scope, scope) and std.mem.eql(u8, m.key, key)) {
-                return m.raw_json;
+                return try allocator.dupe(u8, m.raw_json);
             }
         }
         return null;
@@ -399,6 +422,10 @@ pub const Runtime = struct {
                 self.plans.items[idx] = new_plan;
                 return;
             }
+        }
+        while (self.plans.items.len >= max_plans) {
+            const old = self.plans.orderedRemove(0);
+            self.freePlan(old);
         }
         try self.plans.append(self.allocator, new_plan);
     }
@@ -534,12 +561,21 @@ pub const Runtime = struct {
             }
         }
         const now = self.nowSec();
+        const item_id = try self.randomApprovalId();
+        errdefer self.allocator.free(item_id);
+        const item_sess = try self.allocator.dupe(u8, session);
+        errdefer self.allocator.free(item_sess);
+        const item_cmd = try self.allocator.dupe(u8, command);
+        errdefer self.allocator.free(item_cmd);
+        const item_reason = try self.allocator.dupe(u8, reason);
+        errdefer self.allocator.free(item_reason);
         const created = try self.formatLocalTime(self.allocator, now);
+        errdefer self.allocator.free(created);
         const item = Approval{
-            .id = try self.randomApprovalId(),
-            .session = try self.allocator.dupe(u8, session),
-            .command = try self.allocator.dupe(u8, command),
-            .reason = try self.allocator.dupe(u8, reason),
+            .id = item_id,
+            .session = item_sess,
+            .command = item_cmd,
+            .reason = item_reason,
             .created = created,
             .expires_at = now + approval_ttl_seconds,
         };
@@ -645,6 +681,11 @@ pub const Runtime = struct {
         errdefer self.allocator.free(s_dup);
         const r_dup = try self.allocator.dupe(u8, reason);
         errdefer self.allocator.free(r_dup);
+        while (self.session_allows.items.len >= max_session_allows) {
+            const old = self.session_allows.orderedRemove(0);
+            self.allocator.free(old.session);
+            self.allocator.free(old.reason);
+        }
         try self.session_allows.append(self.allocator, .{
             .session = s_dup,
             .reason = r_dup,

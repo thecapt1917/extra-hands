@@ -52,22 +52,7 @@ pub fn ensureOwnerToken(allocator: std.mem.Allocator, io: Io, env: *const std.pr
     if (loadOwnerToken(allocator, io, env)) |tok| {
         return .{ .token = tok, .created = false };
     } else |_| {}
-
-    var bytes: [24]u8 = undefined;
-    io.random(&bytes);
-    const hex = std.fmt.bytesToHex(bytes, .lower);
-    const tok = try allocator.dupe(u8, &hex);
-
-    const dir = try config.configDir(allocator, io, env);
-    defer allocator.free(dir);
-    _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), io, dir, config.secretDirPermissions()) catch {};
-    const path = try std.fs.path.join(allocator, &.{ dir, "auth.json" });
-    defer allocator.free(path);
-
-    const json = try std.fmt.allocPrint(allocator, "{{\"ownerToken\":\"{s}\"}}\n", .{tok});
-    defer allocator.free(json);
-    try config.writeSecretFile(allocator, io, path, json);
-    return .{ .token = tok, .created = true };
+    return .{ .token = try rotateOwnerToken(allocator, io, env), .created = true };
 }
 
 test "constant-time match" {

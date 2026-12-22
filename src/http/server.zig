@@ -791,13 +791,25 @@ pub fn serve(
     }
 }
 
-fn isLocalRequest(req: Request) bool {
+fn isLoopbackPeer(peer: net.IpAddress) bool {
+    const ip6_loop = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const ip4_mapped = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    return switch (peer) {
+        .ip4 => |a| a.bytes[0] == 127,
+        .ip6 => |a| std.mem.eql(u8, &a.bytes, &ip6_loop) or
+            (std.mem.eql(u8, a.bytes[0..12], &ip4_mapped) and a.bytes[12] == 127),
+    };
+}
+
+fn isLocalRequest(req: Request, peer: net.IpAddress) bool {
+    if (!isLoopbackPeer(peer)) return false;
     const proxy_hdrs = [_][]const u8{
         "cf-connecting-ip",
         "x-forwarded-for",
         "x-forwarded-host",
         "x-real-ip",
         "true-client-ip",
+        "forwarded",
     };
     for (proxy_hdrs) |name| {
         if (req.header(name)) |v| {
@@ -1016,7 +1028,7 @@ fn handleRequest(
 
     // /web/ Audit Console — local access only (keep /authorize reachable over tunnels).
     if (std.mem.eql(u8, req.path, "/web") or std.mem.startsWith(u8, req.path, "/web/")) {
-        if (!isLocalRequest(req)) {
+        if (!isLocalRequest(req, peer)) {
             const local_url = try localDashboardUrlFromSvc(allocator, svc);
             const html = try web_mod.localOnlyPageHtml(allocator, local_url);
             try sendResponse(allocator, writer, req, 403, "Forbidden", "text/html; charset=utf-8", &web_security_headers, html, false);
@@ -1288,19 +1300,30 @@ test "foreignOrigin normalizes default ports and matches public URL" {
     try std.testing.expect(!foreignOrigin(r_xfh, null));
 }
 
-test "isLocalRequest rejects proxy headers and non-loopback hosts" {
+test "isLocalRequest rejects proxy headers, non-loopback hosts, and non-loopback peers" {
+    const loop_peer: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 5000 } };
+    const ext_peer: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 10 }, .port = 5000 } };
+
     const h_local = [_]Header{.{ .name = "host", .value = "localhost:7676" }};
     const r_local = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_local, .body = "" };
-    try std.testing.expect(isLocalRequest(r_local));
+    try std.testing.expect(isLocalRequest(r_local, loop_peer));
+    try std.testing.expect(!isLocalRequest(r_local, ext_peer));
 
     const h_pub = [_]Header{.{ .name = "host", .value = "show.example.com" }};
     const r_pub = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_pub, .body = "" };
-    try std.testing.expect(!isLocalRequest(r_pub));
+    try std.testing.expect(!isLocalRequest(r_pub, loop_peer));
 
     const h_cf = [_]Header{
         .{ .name = "host", .value = "127.0.0.1:7676" },
         .{ .name = "cf-connecting-ip", .value = "1.2.3.4" },
     };
     const r_cf = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_cf, .body = "" };
-    try std.testing.expect(!isLocalRequest(r_cf));
+    try std.testing.expect(!isLocalRequest(r_cf, loop_peer));
+
+    const h_fwd = [_]Header{
+        .{ .name = "host", .value = "127.0.0.1:7676" },
+        .{ .name = "forwarded", .value = "for=1.2.3.4" },
+    };
+    const r_fwd = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_fwd, .body = "" };
+    try std.testing.expect(!isLocalRequest(r_fwd, loop_peer));
 }
