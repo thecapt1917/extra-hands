@@ -112,6 +112,15 @@ pub fn resolvePath(allocator: std.mem.Allocator, io: Io, env: *const std.process
     if (config.getEnvAny(env, &.{ "EXTRA_HANDS_MCP_CONFIG" })) |override| {
         if (override.len > 0) return allocator.dupe(u8, override);
     }
+    const env_path = try config.configPath(allocator, io, env);
+    defer allocator.free(env_path);
+    const env_dir = std.fs.path.dirname(env_path) orelse ".";
+    const env_sibling = try std.fs.path.join(allocator, &.{ env_dir, "mcp.json" });
+    if (config.fileExists(io, env_sibling)) {
+        return env_sibling;
+    }
+    allocator.free(env_sibling);
+
     const dir = try config.configDir(allocator, io, env);
     defer allocator.free(dir);
     return std.fs.path.join(allocator, &.{ dir, "mcp.json" });
@@ -501,4 +510,50 @@ test "parseJsonWithEnv skips header env expansion for disabled server" {
         }
     }
     try std.testing.expect(saw_disabled);
+}
+
+test "resolvePath prefers override, then .env sibling, then configDir fallback" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const home_dir = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home_dir);
+    const proj_dir = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(proj_dir);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, home_dir);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, proj_dir);
+
+    const env_file = try std.fs.path.join(a, &.{ proj_dir, ".env" });
+    defer a.free(env_file);
+    const proj_mcp = try std.fs.path.join(a, &.{ proj_dir, "mcp.json" });
+    defer a.free(proj_mcp);
+    const home_mcp = try std.fs.path.join(a, &.{ home_dir, "mcp.json" });
+    defer a.free(home_mcp);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("EXTRA_HANDS_HOME", home_dir);
+    try env.put("EXTRA_HANDS_ENV_FILE", env_file);
+
+    // 1. No sibling mcp.json -> fallback to configDir/mcp.json.
+    const fallback = try resolvePath(a, io, &env);
+    defer a.free(fallback);
+    try std.testing.expectEqualStrings(home_mcp, fallback);
+
+    // 2. Sibling mcp.json next to .env -> preferred over configDir/mcp.json.
+    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = proj_mcp, .data = "{}" });
+    const sibling = try resolvePath(a, io, &env);
+    defer a.free(sibling);
+    try std.testing.expectEqualStrings(proj_mcp, sibling);
+
+    // 3. Explicit EXTRA_HANDS_MCP_CONFIG -> highest precedence.
+    try env.put("EXTRA_HANDS_MCP_CONFIG", "custom/override.json");
+    const explicit = try resolvePath(a, io, &env);
+    defer a.free(explicit);
+    try std.testing.expectEqualStrings("custom/override.json", explicit);
 }

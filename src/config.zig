@@ -87,7 +87,7 @@ pub fn readLine(reader: *Io.Reader, allocator: std.mem.Allocator, out: *std.Arra
     return error.LineTooLong;
 }
 
-fn fileExists(io: Io, path: []const u8) bool {
+pub fn fileExists(io: Io, path: []const u8) bool {
     _ = Io.Dir.statFile(Io.Dir.cwd(), io, path, .{}) catch return false;
     return true;
 }

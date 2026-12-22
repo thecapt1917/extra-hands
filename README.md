@@ -110,7 +110,7 @@ Precedence: `defaults < <configDir>/.env < ./.env < process env < CLI flags`.
 | `EXTRA_HANDS_ALLOW_OUTSIDE_READ` | `0` | Allow read tools outside workspace (`1` to enable) |
 
 - State lives in `~/.extra-hands` (override with `EXTRA_HANDS_HOME`).
-- Downstream external MCP servers are configured in `~/.extra-hands/mcp.json` (override with `EXTRA_HANDS_MCP_CONFIG`).
+- Downstream external MCP servers are configured in `mcp.json` next to the active `.env` file, with fallback to `~/.extra-hands/mcp.json` (override with `EXTRA_HANDS_MCP_CONFIG`).
 
 ---
 
