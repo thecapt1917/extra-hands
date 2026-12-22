@@ -41,36 +41,45 @@ comptime {
 }
 
 const help_text =
-    \\extra-hands (Zig rewrite) — local MCP server
+    \\extra-hands v
+++ version.version ++
+    \\ — local MCP server
+    \\author: 
+++ version.author ++ " (" ++ version.repo ++ ")" ++
+    \\
     \\
     \\Usage:
-    \\  extra-hands serve [flags]       Start Streamable HTTP MCP + OAuth + /web server
-    \\  extra-hands serve --stdio       Same as stdio
-    \\  extra-hands stdio [flags]       Run MCP server over stdio
-    \\  extra-hands stop                Stop running HTTP server
-    \\  extra-hands doctor | status     Inspect config, URL, and running server
-    \\  extra-hands config [show|path|set <key=value ...>]
-    \\  extra-hands init [--port N] [--workspace PATH] [--public-url URL] [--hold-ms N]
-    \\  extra-hands url                 Print MCP URL
-    \\  extra-hands password            Print owner password
-    \\  extra-hands revoke [--all | --client <id> | --token <tok>]
-    \\  extra-hands rotate-password     Generate a new owner password and revoke OAuth tokens
-    \\  extra-hands version             Print version
-    \\  extra-hands help                Show this help
+    \\  extra-hands <command> [flags]
     \\
-    \\Common flags:
-    \\  --workspace <path>    Workspace root directory
-    \\  --hold-ms <n>         Hold timeout in ms (500..55000)
-    \\  --audit-log <path>    Audit JSONL file path (off/none to disable)
-    \\  --no-audit-log        Disable audit logging
-    \\  --no-sandbox                   Force sandbox=none
-    \\  --allow-read-outside-workspace Allow read tools outside the workspace root (sensitive paths remain blocked)
-    \\  --yolo                         Disable confirmation guards and workspace read/write boundaries (DESTRUCTIVE)
+    \\Commands:
+    \\  serve [flags]          Start HTTP MCP + OAuth + local /web dashboard
+    \\  stdio [flags]          Run MCP server over stdio
+    \\  init [flags]           Create default .env configuration
+    \\  config [show|path|set] Inspect or update configuration
+    \\  doctor | status        Inspect config, URL, and running server
+    \\  url                    Print MCP URL
+    \\  password               Print owner password
+    \\  rotate-password        Rotate owner password and revoke OAuth tokens
+    \\  revoke [flags]         Revoke tokens (--all | --client <id> | --token <tok>)
+    \\  stop                   Stop running HTTP server
+    \\  version                Print version
+    \\  help                   Show this help
     \\
-    \\Serve flags:
-    \\  --port <n>            Override listen port (default 7676)
-    \\  --listen-host <host>  Override listen host
-    \\  --bearer-token <tok>  Static bearer token accepted alongside OAuth
+    \\Flags (serve / stdio / init):
+    \\  --workspace <path>     Workspace root directory
+    \\  --hold-ms <n>          Hold timeout in ms (500..55000)
+    \\  --outside-read         Allow read tools outside workspace (sensitive paths stay blocked)
+    \\  --port <n>             Listen port for serve/init (default: 7676)
+    \\  --listen-host <host>   Listen host for serve (default: 127.0.0.1)
+    \\  --public-url <url>     Public base URL for MCP/OAuth discovery (init)
+    \\  --bearer-token <tok>   Static bearer token accepted alongside OAuth (serve)
+    \\  --audit-log <path>     Audit JSONL file path (off/none to disable)
+    \\  --no-audit-log         Disable audit logging
+    \\  --no-sandbox           Force sandbox=none
+    \\  --yolo                 Disable guards, approvals, and workspace boundaries (DESTRUCTIVE)
+    \\
+    \\Environment:
+    \\  Configured via .env or process env (EXTRA_HANDS_*). Run `extra-hands config path`.
     \\
 ;
 
@@ -292,7 +301,7 @@ fn runInit(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ
         } else if (std.mem.eql(u8, a, "--hold-ms") and i + 1 < args.len) {
             i += 1;
             cfg.hold_ms = config.clampHoldMs(try std.fmt.parseInt(u32, args[i], 10));
-        } else if (std.mem.eql(u8, a, "--allow-read-outside-workspace")) {
+        } else if (std.mem.eql(u8, a, "--outside-read")) {
             cfg.allow_outside_read = true;
         } else {
             std.debug.print("Unknown or incomplete flag: {s}\n", .{a});
@@ -344,7 +353,7 @@ fn runStdio(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
             no_audit = true;
         } else if (std.mem.eql(u8, a, "--no-sandbox")) {
             no_sandbox = true;
-        } else if (std.mem.eql(u8, a, "--allow-read-outside-workspace")) {
+        } else if (std.mem.eql(u8, a, "--outside-read")) {
             cfg.allow_outside_read = true;
         } else if (std.mem.eql(u8, a, "--yolo")) {
             yolo = true;
@@ -439,7 +448,7 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
             no_audit = true;
         } else if (std.mem.eql(u8, a, "--no-sandbox")) {
             no_sandbox = true;
-        } else if (std.mem.eql(u8, a, "--allow-read-outside-workspace")) {
+        } else if (std.mem.eql(u8, a, "--outside-read")) {
             cfg.allow_outside_read = true;
         } else if (std.mem.eql(u8, a, "--yolo")) {
             yolo = true;

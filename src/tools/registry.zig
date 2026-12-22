@@ -295,13 +295,17 @@ fn dispatch(
         }
         const is_daemon = getBool(obj, "IsDaemon");
         var effective_confirm = getBool(obj, "Confirm");
+        var approved_id: ?[]const u8 = null;
         const hold_ms = shell_mod.effectiveHoldMs(wait_ms_opt, is_daemon, rt.cfg.hold_ms);
         if (!rt.yolo and !sandbox_active and rt.webApprovalRequired()) {
             if (guard_mod.destructiveReason(cmd)) |reason| {
                 if (!(effective_confirm and rt.consumeApproval(session_id, cmd))) {
                     const approval = try rt.requestApproval(session_id, cmd, reason);
                     switch (rt.waitApproval(approval.id, runtime_mod.approval_wait_ms)) {
-                        .approved => effective_confirm = true,
+                        .approved => {
+                            effective_confirm = true;
+                            approved_id = approval.id;
+                        },
                         .denied => {
                             const msg = try std.fmt.allocPrint(
                                 allocator,
@@ -324,7 +328,11 @@ fn dispatch(
                 }
             }
         }
-        return .{ .text = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, effective_confirm, rt.yolo, sandbox_active, temp_dir) };
+        const out = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, effective_confirm, rt.yolo, sandbox_active, temp_dir);
+        if (approved_id) |aid| {
+            return .{ .text = try std.fmt.allocPrint(allocator, "[Approved by owner via local dashboard (request {s})]\n{s}", .{ aid, out }) };
+        }
+        return .{ .text = out };
     }
     if (std.mem.eql(u8, tool_name, "manage_task")) {
         const action = getString(obj, "Action") orelse return error.MissingAction;
