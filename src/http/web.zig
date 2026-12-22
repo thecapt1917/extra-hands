@@ -590,20 +590,21 @@ pub fn dashboardLiveHtml(
     defer allocator.free(ribbon);
     try out.appendSlice(allocator, ribbon);
 
-    // LEFT MAIN PANE: Pending approvals (remote / non-yolo only) + Tool Calls live stream
+    // LEFT MAIN PANE: Pending approvals (non-yolo) + Session Rules + Tool Calls live stream
+    try out.appendSlice(allocator, "<div class=\"pane-main\">");
     {
         const approvals = try rt.pendingApprovals(allocator);
         if (approvals.len > 0) {
             const ah = try std.fmt.allocPrint(
                 allocator,
-                "<section class=\"pane-main\" id=\"approvals\"><div class=\"pane-head\"><h1 class=\"pane-title\">Pending Approvals <span class=\"pane-count\"><strong>{d}</strong></span></h1>" ++
+                "<section id=\"approvals\" style=\"border-bottom:1px solid var(--color-hairline)\"><div class=\"pane-head\"><h1 class=\"pane-title\">Pending Approvals <span class=\"pane-count\"><strong>{d}</strong></span></h1>" ++
                     "<span class=\"pane-count\">Destructive commands waiting for the owner</span></div>",
                 .{approvals.len},
             );
             defer allocator.free(ah);
             try out.appendSlice(allocator, ah);
             for (approvals) |item| {
-                try out.appendSlice(allocator, "<div class=\"task-row\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
+                try out.appendSlice(allocator, "<div class=\"task-row\" style=\"padding:10px 20px\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
                 try appendHtmlEscaped(allocator, &out, item.id);
                 try out.appendSlice(allocator, "</span><span class=\"pill-tag\">");
                 try appendHtmlEscaped(allocator, &out, item.created);
@@ -634,10 +635,11 @@ pub fn dashboardLiveHtml(
         }
         const session_allows = try rt.listSessionAllows(allocator);
         if (session_allows.len > 0) {
-            const sa_head = try std.fmt.allocPrint(allocator, "<section class=\"card\"><div class=\"pane-head\"><h2 class=\"pane-title\">Session Rules (Workspace Only) <span class=\"pane-count\">{d}</span></h2></div>", .{session_allows.len});
+            const sa_head = try std.fmt.allocPrint(allocator, "<section id=\"session-rules\" style=\"border-bottom:1px solid var(--color-hairline)\"><div class=\"pane-head\"><h2 class=\"pane-title\">Session Rules (Workspace Only) <span class=\"pane-count\"><strong>{d}</strong></span></h2></div>", .{session_allows.len});
+            defer allocator.free(sa_head);
             try out.appendSlice(allocator, sa_head);
             for (session_allows) |sa| {
-                try out.appendSlice(allocator, "<div class=\"task-row\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
+                try out.appendSlice(allocator, "<div class=\"task-row\" style=\"padding:8px 20px\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
                 try appendHtmlEscaped(allocator, &out, sa.session);
                 try out.appendSlice(allocator, "</span><span class=\"pill-tag\">");
                 try appendHtmlEscaped(allocator, &out, sa.reason);
@@ -659,7 +661,7 @@ pub fn dashboardLiveHtml(
 
         const head = try std.fmt.allocPrint(
             allocator,
-            "<section class=\"pane-main\" id=\"audit\">" ++
+            "<section id=\"audit\">" ++
             "<div class=\"pane-head\"><h1 class=\"pane-title\">Recent Tool Calls <span class=\"pane-count\"><strong id=\"audit-shown\">{d}</strong> / {d}</span></h1>" ++
             "<span class=\"pane-count\">Click a row to inspect</span></div>" ++
             "<div class=\"toolbar\">" ++
@@ -707,6 +709,7 @@ pub fn dashboardLiveHtml(
         }
         try out.appendSlice(allocator, "</section>");
     }
+    try out.appendSlice(allocator, "</div>");
 
     // RIGHT RAIL: Tasks, Plans, Session Memory
     try out.appendSlice(allocator, "<aside class=\"pane-rail\">");
