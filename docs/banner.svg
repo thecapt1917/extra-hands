@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="Extra Hands — a tiny local MCP server written in pure Zig">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c1c1a"/>
+      <stop offset="1" stop-color="#141413"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.18" cy="0.1" r="0.75">
+      <stop offset="0" stop-color="#d97757" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#d97757" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d97757"/>
+      <stop offset="1" stop-color="#d97757" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="320" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="320" rx="24" fill="url(#glow)"/>
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="23.5" fill="none" stroke="#2e2e2a"/>
+
+  <!-- left: brand -->
+  <text x="72" y="128" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="68" font-weight="800" letter-spacing="1" fill="#faf9f5">EXTRA HANDS</text>
+  <rect x="74" y="146" width="300" height="4" rx="2" fill="url(#rule)"/>
+  <text x="74" y="190" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="24" fill="#b9b4a7">A tiny local MCP server in pure Zig 0.17.1</text>
+
+  <!-- chips -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#faf9f5">
+    <rect x="74" y="228" width="118" height="34" rx="17" fill="#26261f" stroke="#3a3a33"/>
+    <text x="94" y="250">17 tools</text>
+
+    <rect x="204" y="228" width="138" height="34" rx="17" fill="#26261f" stroke="#3a3a33"/>
+    <text x="224" y="250">OAuth 2.1</text>
+
+    <rect x="354" y="228" width="172" height="34" rx="17" fill="#26261f" stroke="#3a3a33"/>
+    <text x="374" y="250">MCP gateway</text>
+
+    <rect x="538" y="228" width="150" height="34" rx="17" fill="#26261f" stroke="#3a3a33"/>
+    <text x="558" y="250">Code Mode</text>
+  </g>
+
+  <!-- right: terminal card -->
+  <g>
+    <rect x="760" y="62" width="448" height="196" rx="16" fill="#0f0f0e" stroke="#31312c"/>
+    <rect x="760" y="62" width="448" height="42" rx="16" fill="#191917"/>
+    <rect x="760" y="88" width="448" height="16" fill="#191917"/>
+    <circle cx="786" cy="83" r="5" fill="#d97757"/>
+    <circle cx="804" cy="83" r="5" fill="#e5c07b"/>
+    <circle cx="822" cy="83" r="5" fill="#7fae7a"/>
+    <text x="852" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#8c877b">localhost</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#d7d2c6">
+      <text x="788" y="136"><tspan fill="#7fae7a">$</tspan> extra-hands serve</text>
+      <text x="788" y="166"><tspan fill="#8c877b">mcp  </tspan>http://127.0.0.1:7676/mcp</text>
+      <text x="788" y="192"><tspan fill="#8c877b">web  </tspan>http://localhost:7676/web/</text>
+      <text x="788" y="222" fill="#d97757">oauth 2.1 · code mode · gateway</text>
+    </g>
+  </g>
+</svg>

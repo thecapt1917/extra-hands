@@ -13,6 +13,11 @@ zig-pkg/
 # Internal planning & rewrite notes
 REWRITE2ZIG.md
 
+# Docs are local-only; keep committed image assets (banner.svg)
+docs/**
+!docs/**/
+!docs/**/*.svg
+
 # Python bytecode
 __pycache__/
 *.pyc
