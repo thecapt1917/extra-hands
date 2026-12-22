@@ -296,10 +296,14 @@ fn dispatch(
         const is_daemon = getBool(obj, "IsDaemon");
         var effective_confirm = getBool(obj, "Confirm");
         var approved_id: ?[]const u8 = null;
+        var session_auto_reason: ?[]const u8 = null;
         const hold_ms = shell_mod.effectiveHoldMs(wait_ms_opt, is_daemon, rt.cfg.hold_ms);
         if (!rt.yolo and !sandbox_active and rt.webApprovalRequired()) {
             if (guard_mod.destructiveReason(cmd)) |reason| {
-                if (!(effective_confirm and rt.consumeApproval(session_id, cmd))) {
+                if (rt.isSessionAllowed(session_id, reason) and commandStaysInWorkspace(rt.workspace, cmd)) {
+                    effective_confirm = true;
+                    session_auto_reason = reason;
+                } else if (!(effective_confirm and rt.consumeApproval(session_id, cmd))) {
                     const approval = try rt.requestApproval(session_id, cmd, reason);
                     switch (rt.waitApproval(approval.id, runtime_mod.approval_wait_ms)) {
                         .approved => {
@@ -329,6 +333,9 @@ fn dispatch(
             }
         }
         const out = try svc.tasks.runCommand(allocator, session_id, rt.workspace, cmd, is_daemon, hold_ms, effective_confirm, rt.yolo, sandbox_active, temp_dir);
+        if (session_auto_reason) |sar| {
+            return .{ .text = try std.fmt.allocPrint(allocator, "[Auto-approved by session rule (workspace only): {s}]\n{s}", .{ sar, out }) };
+        }
         if (approved_id) |aid| {
             return .{ .text = try std.fmt.allocPrint(allocator, "[Approved by owner via local dashboard (request {s})]\n{s}", .{ aid, out }) };
         }
@@ -430,4 +437,85 @@ fn dispatch(
         }
     }
     return error.UnknownTool;
+}
+
+fn isPathDelim(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '"' or c == '\'' or c == ';' or c == '&' or c == '|' or c == '=' or c == ',';
+}
+
+fn normSlash(c: u8) u8 {
+    return if (c == '\\') '/' else std.ascii.toLower(c);
+}
+
+fn startsWithPathPrefix(path: []const u8, prefix: []const u8) bool {
+    if (prefix.len == 0 or path.len < prefix.len) return false;
+    var p_len = prefix.len;
+    while (p_len > 1 and (prefix[p_len - 1] == '/' or prefix[p_len - 1] == '\\')) p_len -= 1;
+    if (path.len < p_len) return false;
+    for (0..p_len) |i| {
+        if (normSlash(path[i]) != normSlash(prefix[i])) return false;
+    }
+    if (path.len == p_len) return true;
+    const next = path[p_len];
+    return next == '/' or next == '\\' or isPathDelim(next);
+}
+
+/// Conservative fail-closed check used before auto-approving a command via a
+/// session allow rule. Returns false if the command references parent traversal,
+/// home/env shortcuts, UNC paths, or any absolute drive path outside `workspace`.
+pub fn commandStaysInWorkspace(workspace: []const u8, cmd: []const u8) bool {
+    if (std.mem.indexOf(u8, cmd, "\\\\") != null) return false;
+    if (std.mem.indexOfScalar(u8, cmd, '~') != null) return false;
+
+    const blocked_vars = [_][]const u8{ "%userprofile%", "%appdata%", "%localappdata%", "%temp%", "%tmp%", "$home" };
+    var lower_buf: [1024]u8 = undefined;
+    if (cmd.len <= lower_buf.len) {
+        for (cmd, 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
+        const low = lower_buf[0..cmd.len];
+        for (blocked_vars) |bv| {
+            if (std.mem.indexOf(u8, low, bv) != null) return false;
+        }
+    } else {
+        // Very long command: stay fail-closed and require explicit approval.
+        return false;
+    }
+
+    // Reject parent directory traversal (".." as a path segment).
+    var i: usize = 0;
+    while (i + 1 < cmd.len) : (i += 1) {
+        if (cmd[i] == '.' and cmd[i + 1] == '.') {
+            const prev_ok = (i == 0) or isPathDelim(cmd[i - 1]) or cmd[i - 1] == '/' or cmd[i - 1] == '\\';
+            const next_ok = (i + 2 == cmd.len) or isPathDelim(cmd[i + 2]) or cmd[i + 2] == '/' or cmd[i + 2] == '\\';
+            if (prev_ok and next_ok) return false;
+        }
+    }
+
+    // Check Windows absolute drive paths (e.g., C:\... or D:/...).
+    i = 0;
+    while (i + 2 < cmd.len) : (i += 1) {
+        const is_drive = std.ascii.isAlphabetic(cmd[i]) and cmd[i + 1] == ':' and (cmd[i + 2] == '\\' or cmd[i + 2] == '/');
+        const at_token_start = (i == 0) or isPathDelim(cmd[i - 1]);
+        if (is_drive and at_token_start) {
+            var end = i;
+            while (end < cmd.len and !isPathDelim(cmd[end])) : (end += 1) {}
+            if (!startsWithPathPrefix(cmd[i..end], workspace)) return false;
+            i = end;
+        }
+    }
+    return true;
+}
+
+test "commandStaysInWorkspace allows workspace paths and rejects escapes" {
+    const ws = "D:\\DEV\\ws";
+    try std.testing.expect(commandStaysInWorkspace(ws, "del tmp.txt"));
+    try std.testing.expect(commandStaysInWorkspace(ws, "rmdir /s /q build_tmp"));
+    try std.testing.expect(commandStaysInWorkspace(ws, "del \"D:\\DEV\\ws\\sub\\a.txt\""));
+    try std.testing.expect(commandStaysInWorkspace(ws, "del d:/dev/ws/a.txt"));
+
+    try std.testing.expect(!commandStaysInWorkspace(ws, "del ..\\secret.txt"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "del C:\\Windows\\System32\\x"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "del D:\\DEV\\ws2\\a.txt"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "del %USERPROFILE%\\a.txt"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "rm -rf ~/Downloads"));
+    try std.testing.expect(!commandStaysInWorkspace(ws, "del \\\\server\\share\\a.txt"));
 }

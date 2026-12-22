@@ -619,11 +619,36 @@ pub fn dashboardLiveHtml(
                 try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"approval_id\" value=\"");
                 try appendHtmlEscaped(allocator, &out, item.id);
                 try out.appendSlice(allocator, "\"><button class=\"btn btn-primary btn-sm\" type=\"submit\">Approve once</button></form> ");
+                try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/approve\" style=\"margin:6px 0;display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                try appendHtmlEscaped(allocator, &out, csrf);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"approval_id\" value=\"");
+                try appendHtmlEscaped(allocator, &out, item.id);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"scope\" value=\"session\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Allow for session (workspace)</button></form> ");
                 try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/deny\" style=\"margin:0;display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"");
                 try appendHtmlEscaped(allocator, &out, csrf);
                 try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"approval_id\" value=\"");
                 try appendHtmlEscaped(allocator, &out, item.id);
                 try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Deny</button></form></div>");
+            }
+            try out.appendSlice(allocator, "</section>");
+        }
+        const session_allows = try rt.listSessionAllows(allocator);
+        if (session_allows.len > 0) {
+            const sa_head = try std.fmt.allocPrint(allocator, "<section class=\"card\"><div class=\"pane-head\"><h2 class=\"pane-title\">Session Rules (Workspace Only) <span class=\"pane-count\">{d}</span></h2></div>", .{session_allows.len});
+            try out.appendSlice(allocator, sa_head);
+            for (session_allows) |sa| {
+                try out.appendSlice(allocator, "<div class=\"task-row\"><div class=\"task-top\"><span class=\"task-meta\"><span class=\"code-chip\">");
+                try appendHtmlEscaped(allocator, &out, sa.session);
+                try out.appendSlice(allocator, "</span><span class=\"pill-tag\">");
+                try appendHtmlEscaped(allocator, &out, sa.reason);
+                try out.appendSlice(allocator, "</span></span>");
+                try out.appendSlice(allocator, "<form method=\"POST\" action=\"/web/session-allow/revoke\" style=\"margin:0;display:inline\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                try appendHtmlEscaped(allocator, &out, csrf);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"session\" value=\"");
+                try appendHtmlEscaped(allocator, &out, sa.session);
+                try out.appendSlice(allocator, "\"><input type=\"hidden\" name=\"reason\" value=\"");
+                try appendHtmlEscaped(allocator, &out, sa.reason);
+                try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Revoke</button></form></div></div>");
             }
             try out.appendSlice(allocator, "</section>");
         }

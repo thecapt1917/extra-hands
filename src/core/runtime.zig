@@ -19,6 +19,11 @@ pub const max_approvals: usize = 128;
 
 pub const ApprovalOutcome = enum { approved, denied, timeout };
 
+pub const SessionAllow = struct {
+    session: []const u8,
+    reason: []const u8,
+};
+
 pub const Approval = struct {
     id: []const u8,
     session: []const u8,
@@ -73,6 +78,7 @@ pub const Runtime = struct {
     require_web_approval: bool = false,
     approval_url: []const u8 = "",
     approvals: std.ArrayList(Approval) = .empty,
+    session_allows: std.ArrayList(SessionAllow) = .empty,
     services: ?@import("../tools/registry.zig").Services = null,
 
     pub fn lock(self: *Runtime) void {
@@ -124,6 +130,11 @@ pub const Runtime = struct {
         self.plans.deinit(self.allocator);
         for (self.approvals.items) |a| self.freeApproval(a);
         self.approvals.deinit(self.allocator);
+        for (self.session_allows.items) |sa| {
+            self.allocator.free(sa.session);
+            self.allocator.free(sa.reason);
+        }
+        self.session_allows.deinit(self.allocator);
         if (self.approval_url.len > 0) self.allocator.free(self.approval_url);
         self.allocator.free(self.workspace);
         self.allocator.free(self.home);
@@ -591,6 +602,14 @@ pub const Runtime = struct {
     }
 
     pub fn decideApproval(self: *Runtime, id: []const u8, approve: bool) bool {
+        return self.decideApprovalInner(id, approve, false);
+    }
+
+    pub fn decideApprovalForSession(self: *Runtime, id: []const u8) bool {
+        return self.decideApprovalInner(id, true, true);
+    }
+
+    fn decideApprovalInner(self: *Runtime, id: []const u8, approve: bool, remember_session: bool) bool {
         var found = false;
         {
             self.lock();
@@ -601,6 +620,9 @@ pub const Runtime = struct {
                 if (approve) {
                     self.approvals.items[idx].approved = true;
                     self.approvals.items[idx].expires_at = self.nowSec() + approval_ttl_seconds;
+                    if (remember_session) {
+                        self.addSessionAllowLocked(item.session, item.reason) catch {};
+                    }
                 } else {
                     const old = self.approvals.orderedRemove(idx);
                     self.freeApproval(old);
@@ -611,6 +633,61 @@ pub const Runtime = struct {
         }
         if (found) self.approval_cond.broadcast(self.io);
         return found;
+    }
+
+    fn addSessionAllowLocked(self: *Runtime, session: []const u8, reason: []const u8) !void {
+        for (self.session_allows.items) |sa| {
+            if (std.mem.eql(u8, sa.session, session) and std.mem.eql(u8, sa.reason, reason)) {
+                return;
+            }
+        }
+        const s_dup = try self.allocator.dupe(u8, session);
+        errdefer self.allocator.free(s_dup);
+        const r_dup = try self.allocator.dupe(u8, reason);
+        errdefer self.allocator.free(r_dup);
+        try self.session_allows.append(self.allocator, .{
+            .session = s_dup,
+            .reason = r_dup,
+        });
+    }
+
+    pub fn isSessionAllowed(self: *Runtime, session: ?[]const u8, reason: []const u8) bool {
+        const s = session orelse "default";
+        self.lock();
+        defer self.unlock();
+        for (self.session_allows.items) |sa| {
+            if (std.mem.eql(u8, sa.session, s) and std.mem.eql(u8, sa.reason, reason)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn listSessionAllows(self: *Runtime, allocator: std.mem.Allocator) ![]SessionAllow {
+        self.lock();
+        defer self.unlock();
+        var out: std.ArrayList(SessionAllow) = .empty;
+        for (self.session_allows.items) |sa| {
+            try out.append(allocator, .{
+                .session = try allocator.dupe(u8, sa.session),
+                .reason = try allocator.dupe(u8, sa.reason),
+            });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn revokeSessionAllow(self: *Runtime, session: []const u8, reason: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        for (self.session_allows.items, 0..) |sa, idx| {
+            if (std.mem.eql(u8, sa.session, session) and std.mem.eql(u8, sa.reason, reason)) {
+                const old = self.session_allows.orderedRemove(idx);
+                self.allocator.free(old.session);
+                self.allocator.free(old.reason);
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn waitApproval(self: *Runtime, id: []const u8, wait_ms: u64) ApprovalOutcome {
@@ -822,4 +899,48 @@ test "waitApproval handles approved, denied, and timeout outcomes" {
     const t_no = try std.Thread.spawn(.{}, Decider.run, .{ &rt, ap_d.id, false });
     try std.testing.expectEqual(ApprovalOutcome.denied, rt.waitApproval(ap_d.id, 2_000));
     t_no.join();
+}
+
+test "decideApprovalForSession stores per-reason session rule and supports revoke" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var rt = Runtime{
+        .allocator = a,
+        .io = io,
+        .env = &env,
+        .cfg = .{ .workspace = "." },
+        .workspace = try a.dupe(u8, "."),
+        .home = try a.dupe(u8, "."),
+        .audit = audit_mod.AuditLog.init(a, io, null),
+    };
+    defer rt.deinit();
+
+    const ap = try rt.requestApproval("s1", "del a.tmp", "Windows file delete command");
+    defer {
+        a.free(ap.id);
+        a.free(ap.session);
+        a.free(ap.command);
+        a.free(ap.reason);
+        a.free(ap.created);
+    }
+    try std.testing.expect(rt.decideApprovalForSession(ap.id));
+    try std.testing.expect(rt.isSessionAllowed("s1", "Windows file delete command"));
+    try std.testing.expect(!rt.isSessionAllowed("s1", "Recursive directory remove"));
+    try std.testing.expect(!rt.isSessionAllowed("s2", "Windows file delete command"));
+
+    const list = try rt.listSessionAllows(a);
+    defer {
+        for (list) |sa| {
+            a.free(sa.session);
+            a.free(sa.reason);
+        }
+        a.free(list);
+    }
+    try std.testing.expectEqual(@as(usize, 1), list.len);
+
+    try std.testing.expect(rt.revokeSessionAllow("s1", "Windows file delete command"));
+    try std.testing.expect(!rt.isSessionAllowed("s1", "Windows file delete command"));
+    try std.testing.expect(!rt.revokeSessionAllow("s1", "Windows file delete command"));
 }

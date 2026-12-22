@@ -1102,10 +1102,26 @@ fn handleRequest(
             return;
         }
         const approve = std.mem.eql(u8, req.path, "/web/approve");
+        const scope = (try formGet(allocator, req.body, "scope")) orelse "";
         const id = (try formGet(allocator, req.body, "approval_id")) orelse "";
-        if (!rt.decideApproval(id, approve)) {
-            std.debug.print("extra-hands: approval decision ignored (not found or expired) | id={s} | approve={}\n", .{ id, approve });
+        const ok = if (approve and std.mem.eql(u8, scope, "session"))
+            rt.decideApprovalForSession(id)
+        else
+            rt.decideApproval(id, approve);
+        if (!ok) {
+            std.debug.print("extra-hands: approval decision ignored (not found or expired) | id={s} | approve={} | scope={s}\n", .{ id, approve, scope });
         }
+        try sendResponse(allocator, writer, req, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/web/session-allow/revoke") and std.mem.eql(u8, req.method, "POST")) {
+        if (!try webCsrfOk(allocator, sessions, req)) {
+            try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);
+            return;
+        }
+        const sess = (try formGet(allocator, req.body, "session")) orelse "";
+        const reason = (try formGet(allocator, req.body, "reason")) orelse "";
+        _ = rt.revokeSessionAllow(sess, reason);
         try sendResponse(allocator, writer, req, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
         return;
     }
