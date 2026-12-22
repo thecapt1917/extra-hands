@@ -660,7 +660,7 @@ pub fn serve(
     listen_host: []const u8,
     preferred_port: u16,
 ) !void {
-    const require_oauth = rt.cfg.connect != .local;
+    const require_oauth = true;
 
     // Bind port with +30 fallback (overflow-safe).
     var port = preferred_port;
@@ -699,15 +699,15 @@ pub fn serve(
 
     var http_svc = svc;
     http_svc.mode = "http";
-    http_svc.connect = rt.cfg.connect.str();
     http_svc.local_mcp = local_mcp_url;
     http_svc.public_mcp = public_mcp_url;
 
+    const local_dashboard_url = try std.fmt.allocPrint(base_allocator, "http://localhost:{d}/web/", .{port});
+    defer base_allocator.free(local_dashboard_url);
+
     rt.services = http_svc;
-    if (rt.cfg.connect != .local and !rt.yolo) {
-        const approval_url = try std.fmt.allocPrint(base_allocator, "{s}/web/", .{issuer});
-        defer base_allocator.free(approval_url);
-        rt.setWebApproval(true, approval_url);
+    if (!rt.yolo) {
+        rt.setWebApproval(true, local_dashboard_url);
     }
 
     var sessions = web_mod.SessionStore.init(std.heap.smp_allocator, io);
@@ -718,15 +718,44 @@ pub fn serve(
     try instance.write(base_allocator, io, rt.env, listen_host, port, mcp_url);
     defer instance.clear(base_allocator, io, rt.env);
 
-    std.debug.print("extra-hands {s} serve | mode={s} | listen={s}:{d} | mcp={s}\n", .{
+    std.debug.print(
+        \\============================================================
+        \\  Extra Hands v{s}
+        \\  Author : {s} ({s})
+        \\------------------------------------------------------------
+        \\  Mode       : HTTP (OAuth required)
+        \\  Listen     : http://{s}:{d}
+        \\  MCP Local  : {s}
+        \\
+    , .{
         version.version,
-        rt.cfg.connect.str(),
+        version.author,
+        version.repo,
         listen_host,
         port,
-        mcp_url,
+        local_mcp_url,
     });
-    std.debug.print("Owner password: {s}\n", .{oauth.owner_token});
-    std.debug.print("Audit console:  {s}/web/\n", .{issuer});
+    if (public_mcp_url) |pub_url| {
+        std.debug.print("  MCP Public : {s}\n", .{pub_url});
+    }
+    std.debug.print(
+        \\  Dashboard  : {s}  (local only)
+        \\  Workspace  : {s}
+        \\  Sandbox    : {s} | Code Mode: {s} | Ext MCP: {d}
+        \\  Outside Rd : {s} | YOLO: {s}
+        \\  Password   : {s}
+        \\============================================================
+        \\
+    , .{
+        local_dashboard_url,
+        rt.workspace,
+        rt.sandbox_mode.str(),
+        if (svc.code.available()) "on" else "off",
+        if (svc.gateway) |gw| gw.count() else 0,
+        if (rt.allowOutsideRead()) "on" else "off",
+        if (rt.yolo) "ON" else "off",
+        oauth.owner_token,
+    });
 
     var conns = std.atomic.Value(usize).init(0);
     while (true) {
@@ -760,6 +789,37 @@ pub fn serve(
         };
         t.detach();
     }
+}
+
+fn isLocalRequest(req: Request) bool {
+    const proxy_hdrs = [_][]const u8{
+        "cf-connecting-ip",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+        "true-client-ip",
+    };
+    for (proxy_hdrs) |name| {
+        if (req.header(name)) |v| {
+            if (std.mem.trim(u8, v, " \t").len > 0) return false;
+        }
+    }
+    const host_raw = req.header("host") orelse return false;
+    return isLoopbackHost(host_raw);
+}
+
+fn localDashboardUrlFromSvc(allocator: std.mem.Allocator, svc: registry.Services) ![]u8 {
+    if (svc.local_mcp) |mcp| {
+        if (std.mem.lastIndexOfScalar(u8, mcp, ':')) |colon| {
+            const after = mcp[colon + 1 ..];
+            const end = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
+            const port_s = after[0..end];
+            if (port_s.len > 0) {
+                return std.fmt.allocPrint(allocator, "http://localhost:{s}/web/", .{port_s});
+            }
+        }
+    }
+    return allocator.dupe(u8, "http://localhost:7676/web/");
 }
 
 fn handleRequest(
@@ -954,7 +1014,15 @@ fn handleRequest(
         return;
     }
 
-    // /web/ Audit Console
+    // /web/ Audit Console — local access only (keep /authorize reachable over tunnels).
+    if (std.mem.eql(u8, req.path, "/web") or std.mem.startsWith(u8, req.path, "/web/")) {
+        if (!isLocalRequest(req)) {
+            const local_url = try localDashboardUrlFromSvc(allocator, svc);
+            const html = try web_mod.localOnlyPageHtml(allocator, local_url);
+            try sendResponse(allocator, writer, req, 403, "Forbidden", "text/html; charset=utf-8", &web_security_headers, html, false);
+            return;
+        }
+    }
     if (std.mem.eql(u8, req.path, "/web") or std.mem.eql(u8, req.path, "/web/")) {
         const sec_hdrs = web_security_headers;
         if (try sessions.getSession(allocator, req.header("cookie"))) |sess| {
@@ -1202,4 +1270,21 @@ test "foreignOrigin normalizes default ports and matches public URL" {
     };
     const r_xfh = Request{ .method = "POST", .target = "/web/login", .path = "/web/login", .query = "", .headers = &headers_xfh, .body = "" };
     try std.testing.expect(!foreignOrigin(r_xfh, null));
+}
+
+test "isLocalRequest rejects proxy headers and non-loopback hosts" {
+    const h_local = [_]Header{.{ .name = "host", .value = "localhost:7676" }};
+    const r_local = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_local, .body = "" };
+    try std.testing.expect(isLocalRequest(r_local));
+
+    const h_pub = [_]Header{.{ .name = "host", .value = "show.example.com" }};
+    const r_pub = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_pub, .body = "" };
+    try std.testing.expect(!isLocalRequest(r_pub));
+
+    const h_cf = [_]Header{
+        .{ .name = "host", .value = "127.0.0.1:7676" },
+        .{ .name = "cf-connecting-ip", .value = "1.2.3.4" },
+    };
+    const r_cf = Request{ .method = "GET", .target = "/web/", .path = "/web/", .query = "", .headers = &h_cf, .body = "" };
+    try std.testing.expect(!isLocalRequest(r_cf));
 }

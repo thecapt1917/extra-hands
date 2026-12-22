@@ -50,9 +50,9 @@ def main():
         env = os.environ.copy()
         env["EXTRA_HANDS_HOME"] = str(home)
 
-        # Initialize config in cloudflare mode so OAuth is enforced on /mcp.
+        # Initialize config (OAuth is always enforced on /mcp).
         subprocess.run(
-            [str(EXE), "init", "--connect", "cloudflare", "--port", "18765", "--public-url", "https://space.example.com", "--workspace", str(ws)],
+            [str(EXE), "init", "--port", "18765", "--public-url", "https://space.example.com", "--workspace", str(ws)],
             env=env,
             check=True,
             stdout=subprocess.PIPE,

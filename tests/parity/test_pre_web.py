@@ -92,8 +92,6 @@ def main():
             [
                 str(EXE),
                 "init",
-                "--connect",
-                "cloudflare",
                 "--port",
                 str(PORT),
                 "--public-url",

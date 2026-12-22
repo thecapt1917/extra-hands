@@ -7,36 +7,7 @@ pub const default_hold_ms: u32 = 45_000;
 pub const min_hold_ms: u32 = 500;
 pub const max_hold_ms: u32 = 55_000;
 
-pub const ConnectMode = enum {
-    local,
-    tailscale,
-    cloudflare,
-    public,
-
-    pub fn parse(s: []const u8) ?ConnectMode {
-        if (std.mem.eql(u8, s, "local")) return .local;
-        if (std.mem.eql(u8, s, "tailscale")) return .tailscale;
-        if (std.mem.eql(u8, s, "cloudflare")) return .cloudflare;
-        if (std.mem.eql(u8, s, "public")) return .public;
-        return null;
-    }
-
-    pub fn str(self: ConnectMode) []const u8 {
-        return switch (self) {
-            .local => "local",
-            .tailscale => "tailscale",
-            .cloudflare => "cloudflare",
-            .public => "public",
-        };
-    }
-
-    pub fn defaultListenHost(self: ConnectMode) []const u8 {
-        return if (self == .public) "0.0.0.0" else "127.0.0.1";
-    }
-};
-
 pub const Config = struct {
-    connect: ConnectMode = .local,
     listen_port: u16 = default_port,
     listen_host: ?[]const u8 = null,
     public_base_url: ?[]const u8 = null,
@@ -49,7 +20,7 @@ pub const Config = struct {
         if (self.listen_host) |h| {
             if (h.len > 0) return h;
         }
-        return self.connect.defaultListenHost();
+        return "127.0.0.1";
     }
 
     pub fn mcpUrl(self: Config, allocator: std.mem.Allocator) ![]const u8 {
@@ -155,7 +126,6 @@ pub fn clampHoldMs(ms: u32) u32 {
 
 pub fn defaults(allocator: std.mem.Allocator, env: *const std.process.Environ.Map) !Config {
     return .{
-        .connect = .local,
         .listen_port = default_port,
         .listen_host = null,
         .public_base_url = null,
@@ -178,11 +148,7 @@ pub fn applyEnvPair(allocator: std.mem.Allocator, env: *const std.process.Enviro
     const key = std.mem.trim(u8, raw_key, " \t\r\n");
     const val = stripQuotes(std.mem.trim(u8, raw_val, " \t\r\n"));
 
-    if (std.mem.eql(u8, key, "EXTRA_HANDS_CONNECT")) {
-        if (val.len == 0) return;
-        const mode = ConnectMode.parse(val) orelse return error.InvalidConnect;
-        cfg.connect = mode;
-    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_PORT")) {
+    if (std.mem.eql(u8, key, "EXTRA_HANDS_PORT")) {
         if (val.len == 0) return;
         const p = try std.fmt.parseInt(u16, val, 10);
         if (p == 0) return error.InvalidPort;
@@ -246,7 +212,6 @@ fn applyDotEnvFile(allocator: std.mem.Allocator, io: Io, env: *const std.process
 fn applyProcessEnvOverrides(allocator: std.mem.Allocator, env: *const std.process.Environ.Map, cfg: *Config) !void {
     const EnvKey = struct { canonical: []const u8, names: []const []const u8 };
     const keys = [_]EnvKey{
-        .{ .canonical = "EXTRA_HANDS_CONNECT", .names = &.{ "EXTRA_HANDS_CONNECT", "GEMINI_HANDS_CONNECT" } },
         .{ .canonical = "EXTRA_HANDS_PORT", .names = &.{ "EXTRA_HANDS_PORT", "GEMINI_HANDS_PORT" } },
         .{ .canonical = "EXTRA_HANDS_LISTEN_HOST", .names = &.{ "EXTRA_HANDS_LISTEN_HOST", "GEMINI_HANDS_LISTEN_HOST" } },
         .{ .canonical = "EXTRA_HANDS_PUBLIC_URL", .names = &.{ "EXTRA_HANDS_PUBLIC_URL", "GEMINI_HANDS_PUBLIC_URL", "PUBLIC_URL", "PUBLIC_BASE_URL" } },
@@ -291,14 +256,14 @@ pub fn toEnvAlloc(allocator: std.mem.Allocator, cfg: Config) ![]u8 {
 
     const header = try std.fmt.allocPrint(
         allocator,
-        "EXTRA_HANDS_CONNECT={s}\nEXTRA_HANDS_PORT={d}\nEXTRA_HANDS_LISTEN_HOST={s}\nEXTRA_HANDS_PUBLIC_URL={s}\nEXTRA_HANDS_WORKSPACE={s}\nEXTRA_HANDS_HOLD_MS={d}\nEXTRA_HANDS_OAUTH_HOSTS=",
+        "EXTRA_HANDS_PORT={d}\nEXTRA_HANDS_LISTEN_HOST={s}\nEXTRA_HANDS_PUBLIC_URL={s}\nEXTRA_HANDS_WORKSPACE={s}\nEXTRA_HANDS_HOLD_MS={d}\nEXTRA_HANDS_ALLOW_OUTSIDE_READ={s}\nEXTRA_HANDS_OAUTH_HOSTS=",
         .{
-            cfg.connect.str(),
             cfg.listen_port,
             cfg.listen_host orelse "",
             cfg.public_base_url orelse "",
             cfg.workspace,
             cfg.hold_ms,
+            if (cfg.allow_outside_read) "1" else "0",
         },
     );
     defer allocator.free(header);
@@ -365,13 +330,7 @@ pub fn applySetPair(allocator: std.mem.Allocator, env: *const std.process.Enviro
     const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.InvalidKeyValue;
     const key = std.mem.trim(u8, pair[0..eq], " \t");
     const val = std.mem.trim(u8, pair[eq + 1 ..], " \t");
-    if (std.mem.eql(u8, key, "connect")) {
-        const mode = ConnectMode.parse(val) orelse return error.InvalidConnect;
-        if (mode != cfg.connect) {
-            cfg.public_base_url = null;
-        }
-        cfg.connect = mode;
-    } else if (std.mem.eql(u8, key, "port")) {
+    if (std.mem.eql(u8, key, "port")) {
         const p = try std.fmt.parseInt(u16, val, 10);
         if (p == 0) return error.InvalidPort;
         cfg.listen_port = p;
@@ -483,7 +442,6 @@ test "applyDotEnv parses comments, quotes, export, and CRLF" {
         "PORT=1234\r\n" ++
         "WORKSPACE=C:\\elsewhere\r\n";
     try applyDotEnv(a, &env, &cfg, dotenv);
-    try std.testing.expectEqual(ConnectMode.cloudflare, cfg.connect);
     try std.testing.expectEqual(@as(u16, 9090), cfg.listen_port);
     try std.testing.expectEqualStrings("https://demo.example.com", cfg.public_base_url.?);
     try std.testing.expectEqualStrings("D:\\DEV\\demo", cfg.workspace);

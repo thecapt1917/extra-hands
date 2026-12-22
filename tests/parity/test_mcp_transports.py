@@ -277,7 +277,6 @@ def test_http_web_transport_column(port):
 
         env = os.environ.copy()
         env["EXTRA_HANDS_MCP_CONFIG"] = str(cfg_path)
-        env["EXTRA_HANDS_CONNECT"] = "local"
         token = "test-owner-tok-123"
         env["EXTRA_HANDS_BEARER_TOKEN"] = token
 

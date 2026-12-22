@@ -23,7 +23,6 @@ pub const Services = struct {
     code: *codemode_mod.Manager,
     gateway: ?*gateway_mod.Gateway = null,
     mode: []const u8 = "stdio",
-    connect: ?[]const u8 = null,
     local_mcp: ?[]const u8 = null,
     public_mcp: ?[]const u8 = null,
 };
@@ -168,10 +167,6 @@ fn dispatch(
         try config.appendJsonString(allocator, &out, version.version);
         try out.appendSlice(allocator, ",\"mode\":");
         try config.appendJsonString(allocator, &out, svc.mode);
-        if (svc.connect) |c| {
-            try out.appendSlice(allocator, ",\"connect\":");
-            try config.appendJsonString(allocator, &out, c);
-        }
         if (svc.local_mcp) |u| {
             try out.appendSlice(allocator, ",\"localMcp\":");
             try config.appendJsonString(allocator, &out, u);

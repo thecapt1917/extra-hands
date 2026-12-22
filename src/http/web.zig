@@ -999,6 +999,48 @@ pub fn dashboardHtml(
     return out.toOwnedSlice(allocator);
 }
 
+pub fn localOnlyPageHtml(allocator: std.mem.Allocator, local_url: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+        "<title>Extra Hands — Local Access Only</title>",
+    );
+    try out.appendSlice(allocator, favicon_link);
+    try out.appendSlice(allocator, "<style>");
+    try out.appendSlice(allocator, base_css);
+    try out.appendSlice(allocator, "</style>");
+    try out.appendSlice(allocator, theme_head_script);
+    try out.appendSlice(allocator,
+        "</head><body style=\"display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px\">" ++
+        "<main style=\"max-width:480px;width:100%;border:1px solid var(--border,#e5e5e5);border-radius:14px;padding:28px;background:var(--surface,#fff);box-shadow:0 8px 28px rgba(0,0,0,.08)\">" ++
+        "<div style=\"display:flex;align-items:center;justify-content:space-between;margin-bottom:16px\">" ++
+        "<span class=\"brand\" style=\"font-weight:700;font-size:16px;display:inline-flex;align-items:center;gap:8px\"><img class=\"brand-mark\" src=\"/icon.svg\" alt=\"\" style=\"width:24px;height:24px\">Extra Hands</span>" ++
+        "<button class=\"toggle-btn\" id=\"theme-toggle\" type=\"button\" aria-pressed=\"false\">Dark</button>" ++
+        "</div>" ++
+        "<h1 style=\"font-size:20px;margin:0 0 10px\">Dashboard is Local Only</h1>" ++
+        "<p style=\"font-size:14px;line-height:1.55;margin:0 0 16px;opacity:.85\">For security, the Extra Hands audit dashboard cannot be opened over a tunnel or remote host. Open it directly on your host machine using the local URL below.</p>" ++
+        "<div style=\"padding:10px 12px;border-radius:8px;background:var(--bg-muted,#f5f5f4);font-family:monospace;font-size:13px;margin-bottom:18px;word-break:break-all\" id=\"local-url\">",
+    );
+    try appendHtmlEscaped(allocator, &out, local_url);
+    try out.appendSlice(allocator,
+        "</div>" ++
+        "<div style=\"display:flex;gap:10px;flex-wrap:wrap\">" ++
+        "<a class=\"btn btn-primary\" href=\"",
+    );
+    try appendHtmlEscaped(allocator, &out, local_url);
+    try out.appendSlice(allocator,
+        "\" style=\"text-decoration:none\">Open Local Dashboard</a>" ++
+        "<button class=\"btn btn-secondary\" id=\"copy-local\" type=\"button\">Copy URL</button>" ++
+        "</div>" ++
+        "<script>(function(){var b=document.getElementById('copy-local'),u=document.getElementById('local-url');if(b&&u&&navigator.clipboard){b.addEventListener('click',function(){navigator.clipboard.writeText(u.textContent).then(function(){b.textContent='Copied';setTimeout(function(){b.textContent='Copy URL';},1200);});});}})();</script>",
+    );
+    try out.appendSlice(allocator, theme_toggle_script);
+    try out.appendSlice(allocator, "</main></body></html>");
+    return out.toOwnedSlice(allocator);
+}
+
 pub const security_headers = [_]struct { name: []const u8, value: []const u8 }{
     .{ .name = "X-Frame-Options", .value = "DENY" },
     .{ .name = "X-Content-Type-Options", .value = "nosniff" },
@@ -1040,4 +1082,8 @@ test "escape and security headers" {
         if (std.mem.eql(u8, h.name, "Referrer-Policy") and std.mem.eql(u8, h.value, "same-origin")) ref_same_origin = true;
     }
     try std.testing.expect(ref_same_origin);
+    const local_only = try localOnlyPageHtml(a, "http://localhost:7676/web/");
+    defer a.free(local_only);
+    try std.testing.expect(std.mem.indexOf(u8, local_only, "http://localhost:7676/web/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, local_only, "Open Local Dashboard") != null);
 }

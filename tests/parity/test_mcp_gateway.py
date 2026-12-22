@@ -154,9 +154,10 @@ def main():
 
         # --- Part C: HTTP /mcp + /web/ External MCP section ---
         port = 18779
+        token = "gw-test-token"
         audit_path = os.path.join(tmp, "audit.jsonl")
         srv = subprocess.Popen(
-            [EXE, "serve", "--port", str(port), "--listen-host", "127.0.0.1", "--workspace", tmp, "--audit-log", audit_path],
+            [EXE, "serve", "--port", str(port), "--listen-host", "127.0.0.1", "--workspace", tmp, "--audit-log", audit_path, "--bearer-token", token],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -175,7 +176,7 @@ def main():
             st, _, body = http_req(port, "POST", "/mcp", body=json.dumps({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "mock__echo", "arguments": {"text": "http-gw"}},
-            }), headers={"Content-Type": "application/json"})
+            }), headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
             assert st == 200 and "http-gw" in body, (st, body)
             with open(audit_path, "r", encoding="utf-8") as af:
                 assert "mock__echo" in af.read()

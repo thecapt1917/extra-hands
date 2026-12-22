@@ -50,7 +50,7 @@ const help_text =
     \\  extra-hands stop                Stop running HTTP server
     \\  extra-hands doctor | status     Inspect config, URL, and running server
     \\  extra-hands config [show|path|set <key=value ...>]
-    \\  extra-hands init --connect <mode> [--port N] [--workspace PATH] [--public-url URL] [--hold-ms N]
+    \\  extra-hands init [--port N] [--workspace PATH] [--public-url URL] [--hold-ms N]
     \\  extra-hands url                 Print MCP URL
     \\  extra-hands password            Print owner password
     \\  extra-hands revoke [--all | --client <id> | --token <tok>]
@@ -227,8 +227,19 @@ fn runDoctor(allocator: std.mem.Allocator, io: Io, env: *const std.process.Envir
 
     const report = try std.fmt.allocPrint(
         allocator,
-        "extra-hands {s}\nconfig:    {s}\nmode:      {s}\nworkspace: {s}\npublic url: {s}\nmcp url:   {s}\ncodemode:  {}\nserver:    {s}\n",
-        .{ version.version, cfg_path, cfg.connect.str(), cfg.workspace, cfg.public_base_url orelse "", mcp_url, code.available(), status_line },
+        "extra-hands v{s}\nauthor:     {s} ({s})\nconfig:     {s}\nworkspace:  {s}\npublic url: {s}\nmcp url:    {s}\noutside rd: {s}\ncodemode:   {}\nserver:     {s}\n",
+        .{
+            version.version,
+            version.author,
+            version.repo,
+            cfg_path,
+            cfg.workspace,
+            cfg.public_base_url orelse "",
+            mcp_url,
+            if (cfg.allow_outside_read) "on" else "off",
+            code.available(),
+            status_line,
+        },
     );
     try writeStdout(io, report);
 }
@@ -266,15 +277,10 @@ fn runConfig(allocator: std.mem.Allocator, io: Io, env: *const std.process.Envir
 
 fn runInit(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
     var cfg = try config.defaults(allocator, env);
-    var saw_connect = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--connect") and i + 1 < args.len) {
-            i += 1;
-            cfg.connect = config.ConnectMode.parse(args[i]) orelse return error.InvalidConnect;
-            saw_connect = true;
-        } else if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) {
+        if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) {
             i += 1;
             cfg.listen_port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, a, "--workspace") and i + 1 < args.len) {
@@ -286,14 +292,12 @@ fn runInit(allocator: std.mem.Allocator, io: Io, env: *const std.process.Environ
         } else if (std.mem.eql(u8, a, "--hold-ms") and i + 1 < args.len) {
             i += 1;
             cfg.hold_ms = config.clampHoldMs(try std.fmt.parseInt(u32, args[i], 10));
+        } else if (std.mem.eql(u8, a, "--allow-read-outside-workspace")) {
+            cfg.allow_outside_read = true;
         } else {
             std.debug.print("Unknown or incomplete flag: {s}\n", .{a});
             std.process.exit(2);
         }
-    }
-    if (!saw_connect) {
-        std.debug.print("init requires --connect <local|tailscale|cloudflare|public>\n", .{});
-        std.process.exit(2);
     }
     const path = try config.write(allocator, io, env, cfg);
     const msg = try std.fmt.allocPrint(allocator, "Wrote {s}\n", .{path});
@@ -371,8 +375,23 @@ fn runStdio(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     if (rt.yolo) {
         std.debug.print("WARNING: YOLO mode is ON — destructive command guards, remote approvals, and workspace read/write boundaries are DISABLED. Use only in trusted environments.\n", .{});
     }
-    std.debug.print("extra-hands {s} stdio | workspace={s} | sandbox={s} | codemode={} | ext_mcp={d} | audit={s} | yolo={} | outside_read={}\n", .{
+    std.debug.print(
+        \\
+        \\  extra-hands v{s}  (stdio)
+        \\  author     : {s} ({s})
+        \\  workspace  : {s}
+        \\  sandbox    : {s}
+        \\  codemode   : {}
+        \\  ext mcp    : {d}
+        \\  audit      : {s}
+        \\  yolo       : {}
+        \\  outside rd : {}
+        \\
+        \\
+    , .{
         version.version,
+        version.author,
+        version.repo,
         rt.workspace,
         rt.sandbox_mode.str(),
         code.available(),
