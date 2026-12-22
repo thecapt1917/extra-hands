@@ -166,7 +166,7 @@ def main():
                     s.close()
                 time.sleep(0.2)
                 st, _, body = mcp_call(PORT, token, 99, "server_info", {})
-                assert st == 200 and "0.1.13" in body, (st, body)
+                assert st == 200 and "1.0.0" in body, (st, body)
                 results["2_disconnect"] = "PASS"
                 print("[PASS] 2. Abrupt client disconnects tolerated; server stays healthy")
             except Exception as e:

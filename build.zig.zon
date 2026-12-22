@@ -1,6 +1,6 @@
 .{
     .name = .extra_hands,
-    .version = "0.1.13",
+    .version = "1.0.0",
     .fingerprint = 0x9cb57358a3e447cb,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

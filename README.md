@@ -4,7 +4,7 @@
 
 <br>
 
-![Version](https://img.shields.io/badge/version-0.1.13-141413?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.0.0-141413?style=for-the-badge)
 ![Zig](https://img.shields.io/badge/Zig-0.17.1-F7A41D?style=for-the-badge&logo=zig&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-stdio_+_Streamable_HTTP-6D28D9?style=for-the-badge)
 ![OAuth](https://img.shields.io/badge/OAuth-2.1-2563EB?style=for-the-badge)
@@ -27,7 +27,7 @@ Connect web AI clients (Claude, ChatGPT, Gemini, Muse, and more) to your local w
 
 | | |
 | --- | --- |
-| **Version** | `0.1.13` |
+| **Version** | `1.0.0` |
 | **Author** | TheCapt1917 ([github.com/thecapt1917](https://github.com/thecapt1917)) |
 | **Binary (Windows x86_64)** | **1.72 MB** (`ReleaseSmall`) vs **16.90 MB** reference Go binary |
 | **External dependencies** | just one — `muhammad-fiaz/regex.zig` (`0.0.2`) |

@@ -101,7 +101,7 @@ def main():
             # 4. Static Bearer bypasses OAuth
             mcp_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "server_info", "arguments": {}}})
             st, _, body = req(18765, "POST", "/mcp", body=mcp_req, headers={"Authorization": "Bearer static-secret-xyz", "Content-Type": "application/json"})
-            assert st == 200 and "0.1.13" in body, (st, body)
+            assert st == 200 and "1.0.0" in body, (st, body)
             print("[PASS] Static Bearer token on /mcp")
 
             # 5. Full OAuth 2.1 DCR -> authorize -> approve -> token (PKCE S256) -> refresh -> /mcp

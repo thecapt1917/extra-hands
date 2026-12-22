@@ -71,7 +71,7 @@ def main():
 
             # 4. server_info
             info = json.loads(call_tool(proc, 4, "server_info")["result"]["content"][0]["text"])
-            assert info["mode"] == "stdio" and info["version"] == "0.1.13" and info["sandbox"] == "none", info
+            assert info["mode"] == "stdio" and info["version"] == "1.0.0" and info["sandbox"] == "none", info
             print("[PASS] server_info")
 
             # 5. workspace_context & list_skills
