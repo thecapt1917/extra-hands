@@ -43,6 +43,7 @@ pub const Config = struct {
     workspace: []const u8 = "",
     hold_ms: u32 = default_hold_ms,
     oauth_allowed_hosts: []const []const u8 = &.{},
+    allow_outside_read: bool = false,
 
     pub fn effectiveListenHost(self: Config) []const u8 {
         if (self.listen_host) |h| {
@@ -210,6 +211,11 @@ pub fn applyEnvPair(allocator: std.mem.Allocator, env: *const std.process.Enviro
             }
         }
         cfg.oauth_allowed_hosts = try hosts.toOwnedSlice(allocator);
+    } else if (std.mem.eql(u8, key, "EXTRA_HANDS_ALLOW_OUTSIDE_READ")) {
+        cfg.allow_outside_read = std.mem.eql(u8, val, "1") or
+            std.ascii.eqlIgnoreCase(val, "true") or
+            std.ascii.eqlIgnoreCase(val, "yes") or
+            std.ascii.eqlIgnoreCase(val, "on");
     }
 }
 
@@ -247,6 +253,7 @@ fn applyProcessEnvOverrides(allocator: std.mem.Allocator, env: *const std.proces
         .{ .canonical = "EXTRA_HANDS_WORKSPACE", .names = &.{ "EXTRA_HANDS_WORKSPACE", "GEMINI_HANDS_WORKSPACE" } },
         .{ .canonical = "EXTRA_HANDS_HOLD_MS", .names = &.{ "EXTRA_HANDS_HOLD_MS", "GEMINI_HANDS_HOLD_MS" } },
         .{ .canonical = "EXTRA_HANDS_OAUTH_HOSTS", .names = &.{ "EXTRA_HANDS_OAUTH_HOSTS", "GEMINI_HANDS_OAUTH_HOSTS", "OAUTH_ALLOWED_HOSTS" } },
+        .{ .canonical = "EXTRA_HANDS_ALLOW_OUTSIDE_READ", .names = &.{"EXTRA_HANDS_ALLOW_OUTSIDE_READ"} },
     };
     for (keys) |k| {
         if (getEnvAny(env, k.names)) |v| {

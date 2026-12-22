@@ -63,8 +63,9 @@ const help_text =
     \\  --hold-ms <n>         Hold timeout in ms (500..55000)
     \\  --audit-log <path>    Audit JSONL file path (off/none to disable)
     \\  --no-audit-log        Disable audit logging
-    \\  --no-sandbox          Force sandbox=none
-    \\  --yolo                Disable destructiveHint prompts and confirmation guards
+    \\  --no-sandbox                   Force sandbox=none
+    \\  --allow-read-outside-workspace Allow read tools outside the workspace root (sensitive paths remain blocked)
+    \\  --yolo                         Disable confirmation guards and workspace read/write boundaries (DESTRUCTIVE)
     \\
     \\Serve flags:
     \\  --port <n>            Override listen port (default 7676)
@@ -339,6 +340,8 @@ fn runStdio(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
             no_audit = true;
         } else if (std.mem.eql(u8, a, "--no-sandbox")) {
             no_sandbox = true;
+        } else if (std.mem.eql(u8, a, "--allow-read-outside-workspace")) {
+            cfg.allow_outside_read = true;
         } else if (std.mem.eql(u8, a, "--yolo")) {
             yolo = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
@@ -365,7 +368,10 @@ fn runStdio(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     defer gw.deinit();
     gw.startAll();
 
-    std.debug.print("extra-hands {s} stdio | workspace={s} | sandbox={s} | codemode={} | ext_mcp={d} | audit={s} | yolo={}\n", .{
+    if (rt.yolo) {
+        std.debug.print("WARNING: YOLO mode is ON — destructive command guards, remote approvals, and workspace read/write boundaries are DISABLED. Use only in trusted environments.\n", .{});
+    }
+    std.debug.print("extra-hands {s} stdio | workspace={s} | sandbox={s} | codemode={} | ext_mcp={d} | audit={s} | yolo={} | outside_read={}\n", .{
         version.version,
         rt.workspace,
         rt.sandbox_mode.str(),
@@ -373,6 +379,7 @@ fn runStdio(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
         gw.count(),
         audit_path orelse "off",
         rt.yolo,
+        rt.allowOutsideRead(),
     });
 
     try stdio_mod.serve(allocator, io, &rt, .{ .tasks = &tasks, .code = &code, .gateway = &gw });
@@ -413,6 +420,8 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
             no_audit = true;
         } else if (std.mem.eql(u8, a, "--no-sandbox")) {
             no_sandbox = true;
+        } else if (std.mem.eql(u8, a, "--allow-read-outside-workspace")) {
+            cfg.allow_outside_read = true;
         } else if (std.mem.eql(u8, a, "--yolo")) {
             yolo = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
@@ -478,5 +487,8 @@ fn runServe(allocator: std.mem.Allocator, io: Io, env: *const std.process.Enviro
     const listen_host = host_override orelse cfg.effectiveListenHost();
     const port = port_override orelse cfg.listen_port;
 
+    if (rt.yolo) {
+        std.debug.print("WARNING: YOLO mode is ON — destructive command guards, remote approvals, and workspace read/write boundaries are DISABLED. Use only in trusted environments.\n", .{});
+    }
     try http_server.serve(allocator, io, &rt, .{ .tasks = &tasks, .code = &code, .gateway = &gw }, &oauth, listen_host, port);
 }

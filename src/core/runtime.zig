@@ -150,6 +150,18 @@ pub const Runtime = struct {
         return path_mod.ensureAllowed(allocator, self.io, raw, self.workspace, self.home);
     }
 
+    pub fn allowOutsideRead(self: *const Runtime) bool {
+        return self.cfg.allow_outside_read or self.yolo;
+    }
+
+    pub fn ensureAllowedRead(self: *Runtime, allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+        return path_mod.ensureAllowedWithOptions(allocator, self.io, raw, self.workspace, self.home, self.allowOutsideRead());
+    }
+
+    pub fn ensureAllowedWrite(self: *Runtime, allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+        return path_mod.ensureAllowedWithOptions(allocator, self.io, raw, self.workspace, self.home, self.yolo);
+    }
+
     pub fn ensureClaim(self: *Runtime, owner: []const u8, canon_path: []const u8) !void {
         self.lock();
         defer self.unlock();

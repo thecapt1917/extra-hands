@@ -15,6 +15,7 @@ pub const Options = struct {
     max_depth: ?usize = null,
     max_files: ?usize = null,
     include_private: ?bool = null,
+    allow_outside: bool = false,
 };
 
 const Lang = enum { go, zig, python, js_ts, rust, c_like, ruby, php, shell, markdown, unknown };
@@ -195,7 +196,7 @@ pub fn codeOutline(
 
         var matched_files: usize = 0;
         var omitted_files: usize = 0;
-        try walkOutline(allocator, io, abs_path, 0, max_depth, max_files, inc, workspace, home, &matched_files, &omitted_files, &out);
+        try walkOutline(allocator, io, abs_path, 0, max_depth, max_files, inc, opt.allow_outside, workspace, home, &matched_files, &omitted_files, &out);
 
         if (matched_files == 0) {
             return std.fmt.allocPrint(allocator, "No outline symbols found under {s}", .{abs_path});
@@ -224,6 +225,7 @@ fn walkOutline(
     max_depth: usize,
     max_files: usize,
     include_private: bool,
+    allow_outside: bool,
     workspace: []const u8,
     home: []const u8,
     matched_files: *usize,
@@ -240,13 +242,13 @@ fn walkOutline(
         defer allocator.free(full);
 
         if (entry.kind == .directory) {
-            const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
+            const allowed = path_mod.ensureAllowedWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
             defer allocator.free(allowed);
             if (!search_mod.shouldSkipDir(entry.name) and depth < max_depth) {
-                try walkOutline(allocator, io, allowed, depth + 1, max_depth, max_files, include_private, workspace, home, matched_files, omitted_files, out);
+                try walkOutline(allocator, io, allowed, depth + 1, max_depth, max_files, include_private, allow_outside, workspace, home, matched_files, omitted_files, out);
             }
         } else if (entry.kind == .file) {
-            if (!(try path_mod.within(allocator, full, workspace)) or try path_mod.isSensitive(allocator, full, home)) continue;
+            if ((!allow_outside and !(try path_mod.within(allocator, full, workspace))) or try path_mod.isSensitive(allocator, full, home)) continue;
             if (detectLang(full) == .unknown) continue;
             if (matched_files.* >= max_files) {
                 omitted_files.* += 1;

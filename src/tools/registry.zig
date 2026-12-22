@@ -186,6 +186,8 @@ fn dispatch(
         try config.appendJsonString(allocator, &out, rt.sandbox_mode.str());
         try out.appendSlice(allocator, ",\"yolo\":");
         try out.appendSlice(allocator, if (rt.yolo) "true" else "false");
+        try out.appendSlice(allocator, ",\"allowOutsideRead\":");
+        try out.appendSlice(allocator, if (rt.allowOutsideRead()) "true" else "false");
         try out.appendSlice(allocator, ",\"codemode\":");
         try out.appendSlice(allocator, if (svc.code.available()) "true}" else "false}");
         return .{ .text = try out.toOwnedSlice(allocator) };
@@ -200,44 +202,45 @@ fn dispatch(
     }
     if (std.mem.eql(u8, tool_name, "list_dir")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        const allowed = try rt.ensureAllowedRead(allocator, raw_path);
         return .{ .text = try search_mod.listDir(allocator, rt.io, allowed) };
     }
     if (std.mem.eql(u8, tool_name, "find_by_name")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
         const pattern = getString(obj, "Pattern") orelse return error.MissingPattern;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
-        return .{ .text = try search_mod.findByName(allocator, rt.io, allowed, pattern, rt.workspace, rt.home) };
+        const allowed = try rt.ensureAllowedRead(allocator, raw_path);
+        return .{ .text = try search_mod.findByNameOpts(allocator, rt.io, allowed, pattern, rt.workspace, rt.home, rt.allowOutsideRead()) };
     }
     if (std.mem.eql(u8, tool_name, "grep_search")) {
         const query = getString(obj, "Query") orelse return error.MissingQuery;
         var roots: std.ArrayList([]const u8) = .empty;
         const pv = obj.get("Path") orelse return error.MissingPath;
         switch (pv) {
-            .string => |s| try roots.append(allocator, try rt.ensureAllowed(allocator, s)),
+            .string => |s| try roots.append(allocator, try rt.ensureAllowedRead(allocator, s)),
             .array => |arr| {
                 if (arr.items.len == 0) return error.MissingPath;
                 for (arr.items) |item| {
                     if (item != .string) return error.InvalidPath;
-                    try roots.append(allocator, try rt.ensureAllowed(allocator, item.string));
+                    try roots.append(allocator, try rt.ensureAllowedRead(allocator, item.string));
                 }
             },
             else => return error.InvalidPath,
         }
-        return .{ .text = try search_mod.grepSearchMulti(allocator, rt.io, roots.items, query, getBool(obj, "CaseInsensitive"), getBool(obj, "IsRegex"), getString(obj, "Glob"), rt.workspace, rt.home) };
+        return .{ .text = try search_mod.grepSearchMultiOpts(allocator, rt.io, roots.items, query, getBool(obj, "CaseInsensitive"), getBool(obj, "IsRegex"), getString(obj, "Glob"), rt.workspace, rt.home, rt.allowOutsideRead()) };
     }
     if (std.mem.eql(u8, tool_name, "code_outline")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        const allowed = try rt.ensureAllowedRead(allocator, raw_path);
         return .{ .text = try outline_mod.codeOutline(allocator, rt.io, allowed, .{
             .max_depth = getUsize(obj, "MaxDepth"),
             .max_files = getUsize(obj, "MaxFiles"),
             .include_private = getBoolOpt(obj, "IncludePrivate"),
+            .allow_outside = rt.allowOutsideRead(),
         }, rt.workspace, rt.home) };
     }
     if (std.mem.eql(u8, tool_name, "read_file")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        const allowed = try rt.ensureAllowedRead(allocator, raw_path);
         const mode: files_mod.ReadMode = if (obj.get("Mode")) |mv| blk: {
             if (mv != .string) return error.InvalidReadMode;
             if (std.mem.eql(u8, mv.string, "head")) break :blk .head;
@@ -253,13 +256,13 @@ fn dispatch(
     if (std.mem.eql(u8, tool_name, "write_file")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
         const content = getString(obj, "Content") orelse return error.MissingContent;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        const allowed = try rt.ensureAllowedWrite(allocator, raw_path);
         try rt.ensureClaim(session_id, allowed);
         return .{ .text = try files_mod.writeFile(allocator, rt.io, allowed, content, getBool(obj, "Overwrite"), getBool(obj, "Append")) };
     }
     if (std.mem.eql(u8, tool_name, "edit_file")) {
         const raw_path = getString(obj, "Path") orelse return error.MissingPath;
-        const allowed = try rt.ensureAllowed(allocator, raw_path);
+        const allowed = try rt.ensureAllowedWrite(allocator, raw_path);
         try rt.ensureClaim(session_id, allowed);
         if (obj.get("Edits")) |ev| {
             if (ev != .array or ev.array.items.len == 0) return error.InvalidEdits;

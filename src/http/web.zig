@@ -925,6 +925,7 @@ pub fn dashboardHtml(
         "<span class=\"pill-tag hide-sm\">YOLO: {}</span>" ++
         "</div><div class=\"top-right\">" ++
         "<button class=\"toggle-btn\" id=\"theme-toggle\" type=\"button\" aria-pressed=\"false\">Dark</button>" ++
+        "<button class=\"toggle-btn\" id=\"alert-toggle\" type=\"button\" aria-pressed=\"false\" title=\"Sound and browser notification for approval requests\">Enable Alerts</button>" ++
         "<button class=\"toggle-btn\" id=\"live-status\" type=\"button\" title=\"Live updates via EventSource\" aria-live=\"polite\"><span class=\"dot\"></span>Live</button>" ++
         "<button class=\"btn btn-secondary btn-sm\" id=\"refresh-now\" type=\"button\" title=\"Refresh now\">Refresh</button>" ++
         "<form method=\"POST\" action=\"/web/logout\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"",
@@ -935,7 +936,17 @@ pub fn dashboardHtml(
     try appendHtmlEscaped(allocator, &out, csrf);
     try out.appendSlice(allocator,
         "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Sign out</button></form>" ++
-        "</div></div></header>" ++
+        "</div></div></header>",
+    );
+    if (rt.yolo) {
+        try out.appendSlice(allocator,
+            "<div role=\"alert\" style=\"max-width:1280px;margin:12px auto 0;padding:10px 14px;border-radius:10px;border:1px solid #c92a2a;background:#fff5f5;color:#c92a2a;font-size:13px;font-weight:600\">" ++
+            "WARNING: YOLO mode is ON — destructive command guards, remote approvals, and workspace read/write boundaries are DISABLED. Use only in trusted environments." ++
+            "</div>",
+        );
+    }
+    try out.appendSlice(allocator,
+        "<div id=\"eh-toast\" role=\"status\" aria-live=\"assertive\" style=\"display:none;position:fixed;right:16px;bottom:16px;z-index:999;max-width:360px;padding:12px 14px;border-radius:10px;border:1px solid #c92a2a;background:#141413;color:#faf9f5;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.25)\"></div>" ++
         "<div id=\"live\">",
     );
     const live = try dashboardLiveHtml(allocator, rt, tasks, gateway, csrf, token_rows);
@@ -965,7 +976,18 @@ pub fn dashboardHtml(
         "var rf=document.getElementById('refresh-now');if(rf)rf.addEventListener('click',function(){saveState();location.reload();});" ++
         "bind();" ++
         "var live=document.getElementById('live');" ++
-        "function swap(html){var openKeys=[];if(live)live.querySelectorAll('#audit-list details[open]').forEach(function(d){var s=d.querySelector('summary');if(s)openKeys.push(s.textContent);});var winY=window.scrollY,al=document.getElementById('audit-list'),logY=al?al.scrollTop:0;var act=document.activeElement,actId=act&&act.id,selStart=null,selEnd=null;try{if(actId&&act.setSelectionRange){selStart=act.selectionStart;selEnd=act.selectionEnd;}}catch(e){}if(live)live.innerHTML=html;bind();if(winY)window.scrollTo(0,winY);var al3=document.getElementById('audit-list');if(al3){al3.scrollTop=logY;al3.querySelectorAll('details').forEach(function(d){var s=d.querySelector('summary');if(s&&openKeys.indexOf(s.textContent)!==-1)d.open=true;});}if(actId){var el=document.getElementById(actId);if(el){el.focus();try{if(selStart!==null&&el.setSelectionRange)el.setSelectionRange(selStart,selEnd);}catch(e){}}}}" ++
+        "var baseTitle=document.title,seenApprovals={},alertsOn=false,audioCtx=null,toastEl=document.getElementById('eh-toast'),alertBtn=document.getElementById('alert-toggle'),toastTimer=null;" ++
+        "function getApprovalIds(){var out={};if(!live)return out;live.querySelectorAll('form[action=\"/web/approve\"] input[name=\"approval_id\"]').forEach(function(inp){if(inp.value)out[inp.value]=inp.closest('.task-row');});return out;}" ++
+        "function syncAlertBtn(){if(!alertBtn)return;alertBtn.textContent=alertsOn?'Alerts On':'Enable Alerts';alertBtn.classList.toggle('active',alertsOn);alertBtn.setAttribute('aria-pressed',alertsOn?'true':'false');}" ++
+        "function unlockAudio(){try{var AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;if(!audioCtx)audioCtx=new AC();if(audioCtx.state==='suspended')audioCtx.resume();}catch(e){}}" ++
+        "function playChime(){try{if(!audioCtx)unlockAudio();if(!audioCtx)return;var t=audioCtx.currentTime;[587.33,880].forEach(function(freq,idx){var osc=audioCtx.createOscillator(),g=audioCtx.createGain();osc.type='sine';osc.frequency.setValueAtTime(freq,t+idx*0.14);g.gain.setValueAtTime(0.0001,t+idx*0.14);g.gain.exponentialRampToValueAtTime(0.18,t+idx*0.14+0.02);g.gain.exponentialRampToValueAtTime(0.0001,t+idx*0.14+0.28);osc.connect(g);g.connect(audioCtx.destination);osc.start(t+idx*0.14);osc.stop(t+idx*0.14+0.3);});}catch(e){}}" ++
+        "function showToast(msg){if(!toastEl)return;toastEl.textContent=msg;toastEl.style.display='block';if(toastTimer)clearTimeout(toastTimer);toastTimer=setTimeout(function(){toastEl.style.display='none';},10000);}" ++
+        "function notifyApproval(id,row){var reason='',cmd='';if(row){var rs=row.querySelector('.task-sess');if(rs)reason=rs.textContent.trim();var cm=row.querySelector('.task-cmd pre');if(cm)cmd=cm.textContent.trim().slice(0,120);}var body=(reason?reason+'\\n':'')+(cmd||('Request '+id));showToast('Approval needed: '+(cmd||id));if(alertsOn){playChime();try{if('Notification'in window&&Notification.permission==='granted'){var n=new Notification('Extra Hands — Approval Needed',{body:body,tag:'eh-'+id});n.onclick=function(){try{window.focus();}catch(e){}n.close();};}}catch(e){}}}" ++
+        "try{alertsOn=localStorage.getItem('eh_alerts')==='1';}catch(e){}syncAlertBtn();" ++
+        "if(alertBtn)alertBtn.addEventListener('click',function(){alertsOn=!alertsOn;try{localStorage.setItem('eh_alerts',alertsOn?'1':'0');}catch(e){}syncAlertBtn();if(alertsOn){unlockAudio();playChime();try{if('Notification'in window&&Notification.permission==='default')Notification.requestPermission();}catch(e){}}});" ++
+        "seenApprovals=getApprovalIds();" ++
+        "function updateTitle(){var count=Object.keys(getApprovalIds()).length;document.title=count>0?'(!) '+count+' Approval — Extra Hands':baseTitle;}updateTitle();" ++
+        "function swap(html){var openKeys=[];if(live)live.querySelectorAll('#audit-list details[open]').forEach(function(d){var s=d.querySelector('summary');if(s)openKeys.push(s.textContent);});var winY=window.scrollY,al=document.getElementById('audit-list'),logY=al?al.scrollTop:0;var act=document.activeElement,actId=act&&act.id,selStart=null,selEnd=null;try{if(actId&&act.setSelectionRange){selStart=act.selectionStart;selEnd=act.selectionEnd;}}catch(e){}if(live)live.innerHTML=html;bind();var cur=getApprovalIds();Object.keys(cur).forEach(function(id){if(!seenApprovals[id])notifyApproval(id,cur[id]);});seenApprovals=cur;updateTitle();if(winY)window.scrollTo(0,winY);var al3=document.getElementById('audit-list');if(al3){al3.scrollTop=logY;al3.querySelectorAll('details').forEach(function(d){var s=d.querySelector('summary');if(s&&openKeys.indexOf(s.textContent)!==-1)d.open=true;});}if(actId){var el=document.getElementById(actId);if(el){el.focus();try{if(selStart!==null&&el.setSelectionRange)el.setSelectionRange(selStart,selEnd);}catch(e){}}}}" ++
         "var st=document.getElementById('live-status');var es=null;" ++
         "function setSt(ok){if(!st)return;st.innerHTML='<span class=\"dot\"></span>'+(ok?'Live':'Reconnecting…');st.classList.toggle('active',ok);}" ++
         "if(window.EventSource&&live){es=new EventSource('/web/events');es.addEventListener('update',function(ev){try{var d=JSON.parse(ev.data);if(typeof d.html==='string')swap(d.html);}catch(e){}});es.onopen=function(){setSt(true);};es.onerror=function(){setSt(false);};}" ++

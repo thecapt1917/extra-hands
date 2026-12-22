@@ -101,6 +101,33 @@ pub fn isSensitive(allocator: std.mem.Allocator, abs_path: []const u8, home: []c
     return false;
 }
 
+/// Validates that `raw` is absolute, resolves symlinks, sits inside `workspace`
+/// (unless `allow_outside` is true), and is not sensitive.
+pub fn ensureAllowedWithOptions(
+    allocator: std.mem.Allocator,
+    io: Io,
+    raw: []const u8,
+    workspace: []const u8,
+    home: []const u8,
+    allow_outside: bool,
+) ![]const u8 {
+    if (!isAbsolute(raw)) return error.PathNotAbsolute;
+    const canon_path = try canonical(allocator, io, raw);
+    errdefer allocator.free(canon_path);
+
+    if (!allow_outside) {
+        const canon_ws = try canonical(allocator, io, workspace);
+        defer allocator.free(canon_ws);
+        if (!(try within(allocator, canon_path, canon_ws))) {
+            return error.OutsideWorkspace;
+        }
+    }
+    if (try isSensitive(allocator, canon_path, home)) {
+        return error.SensitivePath;
+    }
+    return canon_path;
+}
+
 /// Validates that `raw` is absolute, resolves symlinks, sits inside `workspace`, and is not sensitive.
 pub fn ensureAllowed(
     allocator: std.mem.Allocator,
@@ -109,19 +136,7 @@ pub fn ensureAllowed(
     workspace: []const u8,
     home: []const u8,
 ) ![]const u8 {
-    if (!isAbsolute(raw)) return error.PathNotAbsolute;
-    const canon_path = try canonical(allocator, io, raw);
-    errdefer allocator.free(canon_path);
-    const canon_ws = try canonical(allocator, io, workspace);
-    defer allocator.free(canon_ws);
-
-    if (!(try within(allocator, canon_path, canon_ws))) {
-        return error.OutsideWorkspace;
-    }
-    if (try isSensitive(allocator, canon_path, home)) {
-        return error.SensitivePath;
-    }
-    return canon_path;
+    return ensureAllowedWithOptions(allocator, io, raw, workspace, home, false);
 }
 
 test "within and sensitive path checks" {
@@ -132,4 +147,23 @@ test "within and sensitive path checks" {
     try std.testing.expect(try isSensitive(a, "C:\\Users\\me\\.ssh\\id_ed25519", "C:\\Users\\me"));
     try std.testing.expect(try isSensitive(a, "C:\\Users\\me\\.extra-hands\\auth.json", "C:\\Users\\me"));
     try std.testing.expect(!(try isSensitive(a, "C:\\Users\\me\\code\\main.zig", "C:\\Users\\me")));
+}
+
+test "ensureAllowedWithOptions enforces sensitive paths even when allow_outside is true" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(
+        error.OutsideWorkspace,
+        ensureAllowedWithOptions(a, io, "D:\\other\\file.txt", "D:\\proj", "C:\\Users\\me", false),
+    );
+    const ok = try ensureAllowedWithOptions(a, io, "D:\\other\\file.txt", "D:\\proj", "C:\\Users\\me", true);
+    defer a.free(ok);
+    try std.testing.expectError(
+        error.SensitivePath,
+        ensureAllowedWithOptions(a, io, "C:\\Users\\me\\.ssh\\id_rsa", "D:\\proj", "C:\\Users\\me", true),
+    );
+    try std.testing.expectError(
+        error.SensitivePath,
+        ensureAllowedWithOptions(a, io, "C:\\Users\\me\\.extra-hands\\auth.json", "D:\\proj", "C:\\Users\\me", true),
+    );
 }

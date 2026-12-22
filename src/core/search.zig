@@ -98,13 +98,25 @@ pub fn findByName(
     workspace: []const u8,
     home: []const u8,
 ) ![]const u8 {
+    return findByNameOpts(allocator, io, abs_root, pattern, workspace, home, false);
+}
+
+pub fn findByNameOpts(
+    allocator: std.mem.Allocator,
+    io: Io,
+    abs_root: []const u8,
+    pattern: []const u8,
+    workspace: []const u8,
+    home: []const u8,
+    allow_outside: bool,
+) ![]const u8 {
     var matches: std.ArrayList([]const u8) = .empty;
     defer {
         for (matches.items) |m| allocator.free(m);
         matches.deinit(allocator);
     }
 
-    try walkFind(allocator, io, abs_root, pattern, workspace, home, 0, &matches);
+    try walkFind(allocator, io, abs_root, pattern, workspace, home, allow_outside, 0, &matches);
     std.mem.sort([]const u8, matches.items, {}, strLessThan);
 
     var out: std.ArrayList(u8) = .empty;
@@ -126,6 +138,7 @@ fn walkFind(
     pattern: []const u8,
     workspace: []const u8,
     home: []const u8,
+    allow_outside: bool,
     depth: usize,
     matches: *std.ArrayList([]const u8),
 ) !void {
@@ -142,18 +155,18 @@ fn walkFind(
         // Directories and symlinks are realpath-checked; plain entries under an
         // already-allowed directory only need the lexical check.
         if (entry.kind == .directory or entry.kind == .sym_link) {
-            const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
+            const allowed = path_mod.ensureAllowedWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
             defer allocator.free(allowed);
             if (globMatch(pattern, entry.name)) {
                 const label = try std.fmt.allocPrint(allocator, "{s}/", .{allowed});
                 try matches.append(allocator, label);
             }
             if (entry.kind == .directory and !shouldSkipDir(entry.name)) {
-                try walkFind(allocator, io, allowed, pattern, workspace, home, depth + 1, matches);
+                try walkFind(allocator, io, allowed, pattern, workspace, home, allow_outside, depth + 1, matches);
             }
             continue;
         }
-        if (!(try path_mod.within(allocator, full, workspace)) or try path_mod.isSensitive(allocator, full, home)) continue;
+        if ((!allow_outside and !(try path_mod.within(allocator, full, workspace))) or try path_mod.isSensitive(allocator, full, home)) continue;
         if (globMatch(pattern, entry.name)) {
             try matches.append(allocator, try allocator.dupe(u8, full));
         }
@@ -194,6 +207,21 @@ pub fn grepSearchMulti(
     workspace: []const u8,
     home: []const u8,
 ) ![]const u8 {
+    return grepSearchMultiOpts(allocator, io, roots, query, case_insensitive, is_regex, glob_opt, workspace, home, false);
+}
+
+pub fn grepSearchMultiOpts(
+    allocator: std.mem.Allocator,
+    io: Io,
+    roots: []const []const u8,
+    query: []const u8,
+    case_insensitive: bool,
+    is_regex: bool,
+    glob_opt: ?[]const u8,
+    workspace: []const u8,
+    home: []const u8,
+    allow_outside: bool,
+) ![]const u8 {
     if (query.len == 0) return error.EmptyQuery;
     if (roots.len == 0) return error.MissingPath;
     var compiled_opt: ?regex_mod.Regex = if (is_regex) regex_mod.compile(allocator, query, .{ .caseInsensitive = case_insensitive, .ascii = true }) catch return error.InvalidPattern else null;
@@ -215,7 +243,7 @@ pub fn grepSearchMulti(
             }
             try grepFile(allocator, io, abs_root, query, case_insensitive, compiled, &matches);
         } else if (st.kind == .directory) {
-            try walkGrep(allocator, io, abs_root, query, case_insensitive, compiled, glob_opt, workspace, home, 0, &matches);
+            try walkGrep(allocator, io, abs_root, query, case_insensitive, compiled, glob_opt, workspace, home, allow_outside, 0, &matches);
         } else {
             return error.UnsupportedPathKind;
         }
@@ -246,6 +274,7 @@ fn walkGrep(
     glob_opt: ?[]const u8,
     workspace: []const u8,
     home: []const u8,
+    allow_outside: bool,
     depth: usize,
     matches: *std.ArrayList([]const u8),
 ) !void {
@@ -260,13 +289,13 @@ fn walkGrep(
         defer allocator.free(full);
 
         if (entry.kind == .directory) {
-            const allowed = path_mod.ensureAllowed(allocator, io, full, workspace, home) catch continue;
+            const allowed = path_mod.ensureAllowedWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
             defer allocator.free(allowed);
             if (!shouldSkipDir(entry.name)) {
-                try walkGrep(allocator, io, allowed, query, case_insensitive, compiled, glob_opt, workspace, home, depth + 1, matches);
+                try walkGrep(allocator, io, allowed, query, case_insensitive, compiled, glob_opt, workspace, home, allow_outside, depth + 1, matches);
             }
         } else if (entry.kind == .file) {
-            if (!(try path_mod.within(allocator, full, workspace)) or try path_mod.isSensitive(allocator, full, home)) continue;
+            if ((!allow_outside and !(try path_mod.within(allocator, full, workspace))) or try path_mod.isSensitive(allocator, full, home)) continue;
             if (glob_opt) |g| {
                 if (!globMatch(g, entry.name)) continue;
             }
