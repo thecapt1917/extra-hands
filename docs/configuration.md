@@ -61,6 +61,7 @@ Leftover `EXTRA_HANDS_CONNECT=...` entries from older `.env` files are silently 
 ## State & `mcp.json` Discovery
 
 - State directory defaults to `~/.extra-hands` (override with `EXTRA_HANDS_HOME`).
+- Persistent per-workspace notes (`project_notes`) are saved under `<configDir>/projects/<hash>/notes.json`.
 - External MCP servers are loaded from `mcp.json` using this order:
   1. `EXTRA_HANDS_MCP_CONFIG` environment variable
   2. `mcp.json` in the same folder as the active `.env` file

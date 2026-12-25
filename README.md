@@ -97,7 +97,7 @@ https://mcp.example.com/mcp
 When prompted to authorize:
 1. The client opens `https://mcp.example.com/authorize` in your browser.
 2. Enter the **owner password** printed by `extra-hands password`.
-3. Approve the connection. Your client receives an OAuth 2.1 token and discovers all 17 built-in tools (plus any downstream servers configured in `mcp.json`).
+3. Approve the connection. Your client receives an OAuth 2.1 token and discovers all 18 built-in tools (plus any downstream servers configured in `mcp.json`).
 
 ### Step 3: Open the local dashboard
 
@@ -129,7 +129,7 @@ Call server_info and workspace_context, then tell me the server version, active 
 
 - [Configuration & CLI Reference](docs/configuration.md) — commands, flags, `.env` precedence, and `mcp.json` discovery
 - [Security Model](docs/security.md) — path rules, symlinks, `--outside-read`, command guard, session rules, and `--yolo`
-- [Tools & MCP Gateway](docs/tools.md) — all 17 built-in tools, embedded Code Mode, and downstream MCP servers
+- [Tools & MCP Gateway](docs/tools.md) — all 18 built-in tools (including `project_notes`), embedded Code Mode, and downstream MCP servers
 - [Development & Testing](docs/development.md) — building, Zig unit tests, Python parity suite, and roadmap
 
 <div align="center">

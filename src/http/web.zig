@@ -806,6 +806,34 @@ pub fn dashboardLiveHtml(
         }
         try out.appendSlice(allocator, "</div></section>");
 
+        var pnotes_count: usize = 0;
+        for (rt.memories.items) |m| {
+            if (std.mem.eql(u8, m.scope, runtime_mod.project_scope)) pnotes_count += 1;
+        }
+        if (pnotes_count > 0) {
+            const pnh = try std.fmt.allocPrint(
+                allocator,
+                "<section class=\"rail-sec\" id=\"project-notes\"><div class=\"rail-head\">" ++
+                "<h2 class=\"pane-title\">Project Notes</h2>" ++
+                "<span class=\"pane-count\"><strong>{d}</strong> saved</span></div><div class=\"rail-body\">",
+                .{pnotes_count},
+            );
+            defer allocator.free(pnh);
+            try out.appendSlice(allocator, pnh);
+            try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Key</th><th class=\"num\">Bytes</th></tr></thead><tbody>");
+            for (rt.memories.items) |m| {
+                if (!std.mem.eql(u8, m.scope, runtime_mod.project_scope)) continue;
+                try out.appendSlice(allocator, "<tr><td>");
+                try appendHtmlEscaped(allocator, &out, m.key);
+                const sz = try std.fmt.allocPrint(allocator, "</td><td class=\"num\">{d}</td></tr>", .{m.raw_json.len});
+                defer allocator.free(sz);
+                try out.appendSlice(allocator, sz);
+            }
+            try out.appendSlice(allocator, "</tbody></table><form method=\"POST\" action=\"/web/project-notes/clear\" style=\"margin-top:8px\"><input type=\"hidden\" name=\"csrf\" value=\"");
+            try appendHtmlEscaped(allocator, &out, csrf);
+            try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Clear project notes</button></form></div></section>");
+        }
+
         const mh = try std.fmt.allocPrint(
             allocator,
             "<section class=\"rail-sec\" id=\"memory\"><div class=\"rail-head\">" ++

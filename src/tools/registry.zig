@@ -58,6 +58,7 @@ pub fn toolsListJson(allocator: std.mem.Allocator, yolo: bool, has_worker: bool,
         "{{\"name\":\"run_command\",\"description\":\"Run a shell command inside the workspace (Windows uses cmd.exe; use cd or echo %cd% instead of pwd). Destructive commands require Confirm unless sandboxed or --yolo.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"CommandLine\":{{\"type\":\"string\"}},\"toolSummary\":{{\"type\":\"string\"}},\"WaitMsBeforeAsync\":{{\"type\":\"integer\"}},\"IsDaemon\":{{\"type\":\"boolean\"}},\"Confirm\":{{\"type\":\"boolean\"}}}},\"required\":[\"CommandLine\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":{s},\"idempotentHint\":false,\"openWorldHint\":true}}}}," ++
         "{{\"name\":\"manage_task\",\"description\":\"List, inspect status, send input to, or kill background tasks scoped to the current session.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"send_input\",\"kill\"]}},\"TaskId\":{{\"type\":\"string\"}},\"Input\":{{\"type\":\"string\"}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"session_memory\",\"description\":\"In-memory session scratchpad shared with mem.* in execute (up to 64 keys, 256 KB/value, 2 MB total).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"get\",\"set\",\"delete\",\"list\",\"clear\"]}},\"Key\":{{\"type\":\"string\"}},\"Value\":{{\"type\":\"string\"}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
+        "{{\"name\":\"project_notes\",\"description\":\"Persistent workspace-scoped notes saved to disk under ~/.extra-hands/projects/<hash>/notes.json (survives restarts and new chats; up to 64 keys / 64 KB total). Use this for durable decisions, conventions, and context instead of session_memory.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"get\",\"set\",\"delete\",\"list\",\"clear\"]}},\"Key\":{{\"type\":\"string\"}},\"Value\":{{\"type\":\"string\"}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}," ++
         "{{\"name\":\"manage_plan\",\"description\":\"Session-scoped checklist (Goal, up to 25 Steps, up to 25 Findings).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"Action\":{{\"type\":\"string\",\"enum\":[\"set\",\"get\",\"clear\"]}},\"Goal\":{{\"type\":\"string\"}},\"Steps\":{{\"type\":\"array\",\"items\":{{\"type\":\"object\",\"properties\":{{\"Title\":{{\"type\":\"string\"}},\"Status\":{{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"skipped\",\"failed\"]}},\"Note\":{{\"type\":\"string\"}}}},\"required\":[\"Title\"]}}}},\"Findings\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"Action\"]}},\"annotations\":{{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}}}"
     , .{ destructive, destructive, destructive });
 
@@ -189,7 +190,12 @@ fn dispatch(
     }
     if (std.mem.eql(u8, tool_name, "workspace_context")) {
         const idx = try skills_mod.loadIndex(allocator, rt.io, rt.workspace, rt.home, true);
-        return .{ .text = try skills_mod.indexToJsonAlloc(allocator, idx, true) };
+        const base_json = try skills_mod.indexToJsonAlloc(allocator, idx, true);
+        const pcount = rt.projectNotesCount();
+        if (base_json.len > 0 and base_json[base_json.len - 1] == '}') {
+            return .{ .text = try std.fmt.allocPrint(allocator, "{s},\"projectNotesCount\":{d}}}", .{ base_json[0 .. base_json.len - 1], pcount }) };
+        }
+        return .{ .text = base_json };
     }
     if (std.mem.eql(u8, tool_name, "list_skills")) {
         const idx = try skills_mod.loadIndex(allocator, rt.io, rt.workspace, rt.home, false);
@@ -345,28 +351,29 @@ fn dispatch(
         const action = getString(obj, "Action") orelse return error.MissingAction;
         return .{ .text = try svc.tasks.manageTask(allocator, session_id, action, getString(obj, "TaskId"), getString(obj, "Input")) };
     }
-    if (std.mem.eql(u8, tool_name, "session_memory")) {
+    if (std.mem.eql(u8, tool_name, "session_memory") or std.mem.eql(u8, tool_name, "project_notes")) {
+        const target_scope = if (std.mem.eql(u8, tool_name, "project_notes")) runtime_mod.project_scope else session_id;
         const action = getString(obj, "Action") orelse return error.MissingAction;
         if (std.mem.eql(u8, action, "set")) {
             const key = getString(obj, "Key") orelse return error.MissingKey;
             const val = getString(obj, "Value") orelse return error.MissingValue;
-            const n = try rt.memSet(session_id, key, val);
+            const n = try rt.memSet(target_scope, key, val);
             return .{ .text = try std.fmt.allocPrint(allocator, "Stored {s} ({d} bytes).", .{ key, n }) };
         }
         if (std.mem.eql(u8, action, "get")) {
             const key = getString(obj, "Key") orelse return error.MissingKey;
-            if (try rt.memGet(allocator, session_id, key)) |v| return .{ .text = v };
+            if (try rt.memGet(allocator, target_scope, key)) |v| return .{ .text = v };
             return .{ .text = try std.fmt.allocPrint(allocator, "Key \"{s}\" not found.", .{key}) };
         }
         if (std.mem.eql(u8, action, "delete")) {
             const key = getString(obj, "Key") orelse return error.MissingKey;
-            return .{ .text = if (rt.memDelete(session_id, key)) "deleted" else "not_found" };
+            return .{ .text = if (rt.memDelete(target_scope, key)) "deleted" else "not_found" };
         }
         if (std.mem.eql(u8, action, "list")) {
-            return .{ .text = try rt.memListJson(allocator, session_id) };
+            return .{ .text = try rt.memListJson(allocator, target_scope) };
         }
         if (std.mem.eql(u8, action, "clear")) {
-            const n = rt.memClear(session_id);
+            const n = rt.memClear(target_scope);
             return .{ .text = try std.fmt.allocPrint(allocator, "Cleared {d} key(s).", .{n}) };
         }
         return error.UnknownAction;

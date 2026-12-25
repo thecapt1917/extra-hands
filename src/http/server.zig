@@ -1137,6 +1137,15 @@ fn handleRequest(
         try sendResponse(allocator, writer, req, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
         return;
     }
+    if (std.mem.eql(u8, req.path, "/web/project-notes/clear") and std.mem.eql(u8, req.method, "POST")) {
+        if (!try webCsrfOk(allocator, sessions, req)) {
+            try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);
+            return;
+        }
+        _ = rt.memClear(runtime_mod.project_scope);
+        try sendResponse(allocator, writer, req, 302, "Found", "text/plain", &.{.{ .name = "Location", .value = "/web/" }}, "", false);
+        return;
+    }
     if (std.mem.eql(u8, req.path, "/web/tokens/revoke") and std.mem.eql(u8, req.method, "POST")) {
         if (!try webCsrfOk(allocator, sessions, req)) {
             try sendResponse(allocator, writer, req, 403, "Forbidden", "text/plain", &web_security_headers, "Invalid CSRF token", false);

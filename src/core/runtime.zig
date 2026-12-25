@@ -16,6 +16,8 @@ pub const max_plans: usize = 128;
 pub const max_claims: usize = 512;
 pub const claim_expiry_seconds: i64 = 2 * 60 * 60;
 pub const max_session_allows: usize = 128;
+pub const project_scope = "__project__";
+pub const max_project_notes_bytes: usize = 64 * 1024;
 
 pub const approval_ttl_seconds: i64 = 300;
 pub const approval_wait_ms: u64 = 45_000;
@@ -105,7 +107,7 @@ pub const Runtime = struct {
     ) !Runtime {
         const home = try config.homeDir(allocator, env);
         const ws = try path_mod.canonical(allocator, io, cfg.workspace);
-        return .{
+        var rt = Runtime{
             .allocator = allocator,
             .io = io,
             .env = env,
@@ -116,6 +118,8 @@ pub const Runtime = struct {
             .sandbox_mode = sandbox_mod.detect(no_sandbox),
             .audit = audit_mod.AuditLog.init(allocator, io, audit_path),
         };
+        rt.loadProjectNotes();
+        return rt;
     }
 
     pub fn deinit(self: *Runtime) void {
@@ -213,13 +217,136 @@ pub const Runtime = struct {
         });
     }
 
-    // ---- Session Memory (mem.* & session_memory) ----
+    // ---- Session Memory (mem.* & session_memory) + Persistent Project Notes ----
+
+    fn isProjectScope(scope: []const u8) bool {
+        return std.mem.eql(u8, scope, project_scope);
+    }
+
+    pub fn projectNotesCount(self: *Runtime) usize {
+        self.lock();
+        defer self.unlock();
+        var n: usize = 0;
+        for (self.memories.items) |m| {
+            if (isProjectScope(m.scope)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn projectNotesPath(self: *Runtime, allocator: std.mem.Allocator) ![]u8 {
+        const dir = try config.configDir(allocator, self.io, self.env);
+        defer allocator.free(dir);
+
+        var norm = try allocator.alloc(u8, self.workspace.len);
+        defer allocator.free(norm);
+        for (self.workspace, 0..) |ch, i| {
+            if (@import("builtin").os.tag == .windows) {
+                norm[i] = if (ch == '\\') '/' else std.ascii.toLower(ch);
+            } else {
+                norm[i] = ch;
+            }
+        }
+        var nlen = norm.len;
+        while (nlen > 1 and norm[nlen - 1] == '/') nlen -= 1;
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(norm[0..nlen], &digest, .{});
+        const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
+        return std.fs.path.join(allocator, &.{ dir, "projects", &hex, "notes.json" });
+    }
+
+    fn loadProjectNotes(self: *Runtime) void {
+        const path = self.projectNotesPath(self.allocator) catch return;
+        defer self.allocator.free(path);
+        const raw = Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, path, self.allocator, .limited(max_project_notes_bytes * 2)) catch return;
+        defer self.allocator.free(raw);
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{}) catch {
+            std.debug.print("extra-hands: ignoring corrupt project notes file: {s}\n", .{path});
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const notes_val = parsed.value.object.get("notes") orelse return;
+        if (notes_val != .object) return;
+
+        self.lock();
+        defer self.unlock();
+        var total: usize = 0;
+        var count: usize = 0;
+        var it = notes_val.object.iterator();
+        while (it.next()) |entry| {
+            if (count >= max_mem_keys) break;
+            const k = entry.key_ptr.*;
+            if (k.len == 0 or k.len > 128) continue;
+            const v_json = std.json.Stringify.valueAlloc(self.allocator, entry.value_ptr.*, .{}) catch continue;
+            if (total + v_json.len > max_project_notes_bytes) {
+                self.allocator.free(v_json);
+                break;
+            }
+            const s_dup = self.allocator.dupe(u8, project_scope) catch {
+                self.allocator.free(v_json);
+                break;
+            };
+            const k_dup = self.allocator.dupe(u8, k) catch {
+                self.allocator.free(s_dup);
+                self.allocator.free(v_json);
+                break;
+            };
+            self.memories.append(self.allocator, .{
+                .scope = s_dup,
+                .key = k_dup,
+                .raw_json = v_json,
+                .updated_at = self.nowSec(),
+            }) catch {
+                self.allocator.free(s_dup);
+                self.allocator.free(k_dup);
+                self.allocator.free(v_json);
+                break;
+            };
+            count += 1;
+            total += v_json.len;
+        }
+    }
+
+    fn saveProjectNotesLocked(self: *Runtime) !void {
+        const path = try self.projectNotesPath(self.allocator);
+        defer self.allocator.free(path);
+        const dir = std.fs.path.dirname(path) orelse return error.InvalidPath;
+        _ = Io.Dir.createDirPathStatus(Io.Dir.cwd(), self.io, dir, .default_dir) catch {};
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        try out.appendSlice(self.allocator, "{\"workspace\":");
+        try config.appendJsonString(self.allocator, &out, self.workspace);
+        const hdr = try std.fmt.allocPrint(self.allocator, ",\"updated_at\":{d},\"notes\":{{", .{self.nowSec()});
+        defer self.allocator.free(hdr);
+        try out.appendSlice(self.allocator, hdr);
+        var first = true;
+        for (self.memories.items) |m| {
+            if (!isProjectScope(m.scope)) continue;
+            if (!first) try out.append(self.allocator, ',');
+            first = false;
+            try config.appendJsonString(self.allocator, &out, m.key);
+            try out.append(self.allocator, ':');
+            try out.appendSlice(self.allocator, m.raw_json);
+        }
+        try out.appendSlice(self.allocator, "}}\n");
+
+        const tmp = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
+        defer self.allocator.free(tmp);
+        try Io.Dir.writeFile(Io.Dir.cwd(), self.io, .{ .sub_path = tmp, .data = out.items });
+        Io.Dir.rename(Io.Dir.cwd(), tmp, Io.Dir.cwd(), path, self.io) catch {
+            try Io.Dir.writeFile(Io.Dir.cwd(), self.io, .{ .sub_path = path, .data = out.items });
+            Io.Dir.deleteFile(Io.Dir.cwd(), self.io, tmp) catch {};
+        };
+    }
 
     fn pruneExpiredMemory(self: *Runtime) void {
         const now = self.nowSec();
         var i: usize = 0;
         while (i < self.memories.items.len) {
-            if (now - self.memories.items[i].updated_at > mem_expiry_seconds) {
+            if (!isProjectScope(self.memories.items[i].scope) and now - self.memories.items[i].updated_at > mem_expiry_seconds) {
                 const old = self.memories.orderedRemove(i);
                 self.allocator.free(old.scope);
                 self.allocator.free(old.key);
@@ -265,8 +392,10 @@ pub const Runtime = struct {
                 total += m.raw_json.len;
             }
         }
+        const is_proj = isProjectScope(scope);
+        const total_cap = if (is_proj) max_project_notes_bytes else max_mem_total_bytes;
         if (count >= max_mem_keys) return error.MemoryKeyLimitReached;
-        if (total + raw.len > max_mem_total_bytes) return error.MemoryTotalLimitReached;
+        if (total + raw.len > total_cap) return error.MemoryTotalLimitReached;
 
         const now = self.nowSec();
         if (existing_idx) |idx| {
@@ -281,6 +410,7 @@ pub const Runtime = struct {
                 .updated_at = now,
             });
         }
+        if (is_proj) try self.saveProjectNotesLocked();
         return raw.len;
     }
 
@@ -306,6 +436,7 @@ pub const Runtime = struct {
                 self.allocator.free(old.scope);
                 self.allocator.free(old.key);
                 self.allocator.free(old.raw_json);
+                if (isProjectScope(scope)) self.saveProjectNotesLocked() catch {};
                 return true;
             }
         }
@@ -328,6 +459,7 @@ pub const Runtime = struct {
                 i += 1;
             }
         }
+        if (removed > 0 and isProjectScope(scope)) self.saveProjectNotesLocked() catch {};
         return removed;
     }
 
@@ -984,4 +1116,63 @@ test "decideApprovalForSession stores per-reason session rule and supports revok
     try std.testing.expect(rt.revokeSessionAllow("s1", "Windows file delete command"));
     try std.testing.expect(!rt.isSessionAllowed("s1", "Windows file delete command"));
     try std.testing.expect(!rt.revokeSessionAllow("s1", "Windows file delete command"));
+}
+
+test "project_notes persists across Runtime restarts and isolates workspaces" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const home_dir = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home_dir);
+    const ws1 = try std.fs.path.join(a, &.{ root, "ws1" });
+    defer a.free(ws1);
+    const ws2 = try std.fs.path.join(a, &.{ root, "ws2" });
+    defer a.free(ws2);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, home_dir);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, ws1);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, ws2);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("EXTRA_HANDS_HOME", home_dir);
+
+    var notes_path: []u8 = &.{};
+    defer if (notes_path.len > 0) a.free(notes_path);
+    {
+        var rt1 = try Runtime.init(a, io, &env, .{ .workspace = ws1 }, null, false, true);
+        defer rt1.deinit();
+        notes_path = try rt1.projectNotesPath(a);
+        _ = try rt1.memSet(project_scope, "decision", "use-zig");
+        try std.testing.expectEqual(@as(usize, 1), rt1.projectNotesCount());
+    }
+
+    // Reload same workspace -> persisted note is restored.
+    {
+        var rt1_reload = try Runtime.init(a, io, &env, .{ .workspace = ws1 }, null, false, true);
+        defer rt1_reload.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rt1_reload.projectNotesCount());
+        const got = (try rt1_reload.memGet(a, project_scope, "decision")) orelse return error.TestUnexpectedResult;
+        defer a.free(got);
+        try std.testing.expectEqualStrings("\"use-zig\"", got);
+    }
+
+    // Different workspace -> isolated (empty).
+    {
+        var rt2 = try Runtime.init(a, io, &env, .{ .workspace = ws2 }, null, false, true);
+        defer rt2.deinit();
+        try std.testing.expectEqual(@as(usize, 0), rt2.projectNotesCount());
+    }
+
+    // Corrupt JSON file -> Runtime.init starts cleanly with 0 notes.
+    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = notes_path, .data = "{not valid json" });
+    {
+        var rt_bad = try Runtime.init(a, io, &env, .{ .workspace = ws1 }, null, false, true);
+        defer rt_bad.deinit();
+        try std.testing.expectEqual(@as(usize, 0), rt_bad.projectNotesCount());
+    }
 }
