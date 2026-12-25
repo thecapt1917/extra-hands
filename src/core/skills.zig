@@ -130,9 +130,9 @@ pub fn loadIndex(allocator: std.mem.Allocator, io: Io, workspace: []const u8, ho
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {
-            if (entry.kind != .directory) continue;
+            if (entry.kind != .directory and entry.kind != .sym_link) continue;
             const skill_path = try std.fs.path.join(allocator, &.{ skills_dir, entry.name, "SKILL.md" });
-            const allowed = path_mod.ensureAllowed(allocator, io, skill_path, workspace, home) catch {
+            const allowed = path_mod.ensureAllowedReadWithOptions(allocator, io, skill_path, workspace, home, false) catch {
                 allocator.free(skill_path);
                 continue;
             };

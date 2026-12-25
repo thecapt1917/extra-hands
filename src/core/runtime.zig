@@ -171,7 +171,7 @@ pub const Runtime = struct {
     }
 
     pub fn ensureAllowedRead(self: *Runtime, allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
-        return path_mod.ensureAllowedWithOptions(allocator, self.io, raw, self.workspace, self.home, self.allowOutsideRead());
+        return path_mod.ensureAllowedReadWithOptions(allocator, self.io, raw, self.workspace, self.home, self.allowOutsideRead());
     }
 
     pub fn ensureAllowedWrite(self: *Runtime, allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {

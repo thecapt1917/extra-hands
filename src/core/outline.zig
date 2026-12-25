@@ -242,7 +242,7 @@ fn walkOutline(
         defer allocator.free(full);
 
         if (entry.kind == .directory) {
-            const allowed = path_mod.ensureAllowedWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
+            const allowed = path_mod.ensureAllowedReadWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
             defer allocator.free(allowed);
             if (!search_mod.shouldSkipDir(entry.name) and depth < max_depth) {
                 try walkOutline(allocator, io, allowed, depth + 1, max_depth, max_files, include_private, allow_outside, workspace, home, matched_files, omitted_files, out);

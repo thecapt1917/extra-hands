@@ -128,6 +128,43 @@ pub fn ensureAllowedWithOptions(
     return canon_path;
 }
 
+/// Validates read access: `raw` must be absolute and not sensitive.
+/// When `allow_outside` is false, allows the path if either its resolved real target
+/// OR its lexical path (e.g. a symlink/junction placed inside `workspace`) sits inside
+/// `workspace`. Sensitive credential roots are always checked against the real target.
+pub fn ensureAllowedReadWithOptions(
+    allocator: std.mem.Allocator,
+    io: Io,
+    raw: []const u8,
+    workspace: []const u8,
+    home: []const u8,
+    allow_outside: bool,
+) ![]const u8 {
+    if (!isAbsolute(raw)) return error.PathNotAbsolute;
+    const canon_path = try canonical(allocator, io, raw);
+    errdefer allocator.free(canon_path);
+
+    if (!allow_outside) {
+        const canon_ws = try canonical(allocator, io, workspace);
+        defer allocator.free(canon_ws);
+        var ok = try within(allocator, canon_path, canon_ws);
+        if (!ok) {
+            const lex_path = try std.fs.path.resolve(allocator, &.{raw});
+            defer allocator.free(lex_path);
+            const lex_ws = try std.fs.path.resolve(allocator, &.{workspace});
+            defer allocator.free(lex_ws);
+            ok = (try within(allocator, lex_path, canon_ws)) or (try within(allocator, lex_path, lex_ws));
+        }
+        if (!ok) {
+            return error.OutsideWorkspace;
+        }
+    }
+    if (try isSensitive(allocator, canon_path, home)) {
+        return error.SensitivePath;
+    }
+    return canon_path;
+}
+
 /// Validates that `raw` is absolute, resolves symlinks, sits inside `workspace`, and is not sensitive.
 pub fn ensureAllowed(
     allocator: std.mem.Allocator,

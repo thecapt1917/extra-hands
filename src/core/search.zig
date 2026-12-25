@@ -155,7 +155,7 @@ fn walkFind(
         // Directories and symlinks are realpath-checked; plain entries under an
         // already-allowed directory only need the lexical check.
         if (entry.kind == .directory or entry.kind == .sym_link) {
-            const allowed = path_mod.ensureAllowedWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
+            const allowed = path_mod.ensureAllowedReadWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
             defer allocator.free(allowed);
             if (globMatch(pattern, entry.name)) {
                 const label = try std.fmt.allocPrint(allocator, "{s}/", .{allowed});
@@ -289,7 +289,7 @@ fn walkGrep(
         defer allocator.free(full);
 
         if (entry.kind == .directory) {
-            const allowed = path_mod.ensureAllowedWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
+            const allowed = path_mod.ensureAllowedReadWithOptions(allocator, io, full, workspace, home, allow_outside) catch continue;
             defer allocator.free(allowed);
             if (!shouldSkipDir(entry.name)) {
                 try walkGrep(allocator, io, allowed, query, case_insensitive, compiled, glob_opt, workspace, home, allow_outside, depth + 1, matches);
