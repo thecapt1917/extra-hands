@@ -1,10 +1,38 @@
-# Extra Hands
+<div align="center">
 
-A tiny, single-binary local MCP server written in pure Zig `0.17.1`. Connect web AI agents (Claude, ChatGPT, Gemini, Muse, and any OAuth 2.1 MCP client) to your local workspace with destructive-command approvals, an embedded Code Mode runtime, and a local-only dashboard.
+<img src="docs/banner.svg" alt="Extra Hands — a tiny local MCP server written in pure Zig" width="100%">
 
-- **Version:** `0.1.13`
-- **Author:** TheCapt1917 ([github.com/thecapt1917](https://github.com/thecapt1917))
-- **Binary size (Windows x86_64):** ~1.72 MB (`ReleaseSmall`)
+<br>
+
+![Version](https://img.shields.io/badge/version-1.0.0-141413?style=for-the-badge)
+![Zig](https://img.shields.io/badge/Zig-0.17.1-F7A41D?style=for-the-badge&logo=zig&logoColor=white)
+![MCP](https://img.shields.io/badge/MCP-stdio_+_Streamable_HTTP-6D28D9?style=for-the-badge)
+![OAuth](https://img.shields.io/badge/OAuth-2.1-2563EB?style=for-the-badge)
+![Code Mode](https://img.shields.io/badge/Code_Mode-embedded-D97757?style=for-the-badge)
+![Binary](https://img.shields.io/badge/binary-1.72_MB-2E7D32?style=for-the-badge)
+![Dependencies](https://img.shields.io/badge/dependencies-1-0EA5E9?style=for-the-badge)
+![Platform](https://img.shields.io/badge/platform-Windows_%7C_Linux_%7C_macOS-4B5563?style=for-the-badge)
+![Tests](https://img.shields.io/badge/tests-passing-16A34A?style=for-the-badge)
+
+**A tiny, single-binary local MCP server written in pure Zig `0.17.1`.**  
+Connect web AI agents (Claude, ChatGPT, Gemini, Muse, and more) to your local workspace with OAuth 2.1, destructive-command approvals, an embedded Code Mode runtime, and a local-only live dashboard.
+
+[Run Extra Hands](#1-run-extra-hands) · [Connect Web AI](#2-connect-a-web-ai-agent) · [Configuration](docs/configuration.md) · [Security](docs/security.md) · [Tools](docs/tools.md) · [Development](docs/development.md)
+
+</div>
+
+---
+
+## At a glance
+
+| | |
+| --- | --- |
+| **Version** | `1.0.0` |
+| **Author** | TheCapt1917 ([github.com/thecapt1917](https://github.com/thecapt1917)) |
+| **Binary (Windows x86_64)** | **1.72 MB** (`ReleaseSmall`) vs **16.90 MB** reference Go binary |
+| **External dependencies** | just one — `muhammad-fiaz/regex.zig` (`0.0.2`) |
+| **Transports** | `stdio` + Streamable HTTP (`/mcp`) |
+| **State directory** | `~/.extra-hands` (override with `EXTRA_HANDS_HOME`) |
 
 ---
 
@@ -36,15 +64,10 @@ extra-hands password
 extra-hands serve
 ```
 
-Check status anytime with:
+Check status or stop the server anytime:
 
 ```powershell
 extra-hands doctor
-```
-
-Stop a running server with:
-
-```powershell
 extra-hands stop
 ```
 
@@ -108,3 +131,9 @@ Call server_info and workspace_context, then tell me the server version, active 
 - [Security Model](docs/security.md) — path rules, symlinks, `--outside-read`, command guard, session rules, and `--yolo`
 - [Tools & MCP Gateway](docs/tools.md) — all 17 built-in tools, embedded Code Mode, and downstream MCP servers
 - [Development & Testing](docs/development.md) — building, Zig unit tests, Python parity suite, and roadmap
+
+<div align="center">
+
+**Extra Hands** — your workspace, in the hands of your AI.
+
+</div>
