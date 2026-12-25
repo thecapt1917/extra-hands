@@ -23,6 +23,12 @@ Connect web AI agents (Claude, ChatGPT, Gemini, Muse, and more) to your local wo
 
 ---
 
+## How it works
+
+<p align="center">
+  <img src="docs/demo-files.svg" alt="Extra Hands demo — Web AI Agent editing local workspace files over MCP" width="100%">
+</p>
+
 ## At a glance
 
 | | |
@@ -123,10 +129,15 @@ After connecting, try asking your web AI agent:
 Call server_info and workspace_context, then tell me the server version, active workspace, yolo status, and allowOutsideRead.
 ```
 
+### Install the Agent Skill (optional)
+
+If your web AI agent supports Agent Skills (`SKILL.md`), install [`skills/extra-hands/SKILL.md`](skills/extra-hands/SKILL.md) so it automatically starts sessions with `workspace_context` and `project_notes`, picks the right file/search/Code Mode tools, and handles local `/web/` approvals cleanly.
+
 ---
 
 ## Documentation
 
+- [Agent Skill (`SKILL.md`)](skills/extra-hands/SKILL.md) — ready-to-install workflow guide for web AI agents
 - [Configuration & CLI Reference](docs/configuration.md) — commands, flags, `.env` precedence, and `mcp.json` discovery
 - [Security Model](docs/security.md) — path rules, symlinks, `--outside-read`, command guard, session rules, and `--yolo`
 - [Tools & MCP Gateway](docs/tools.md) — all 18 built-in tools (including `project_notes`), embedded Code Mode, and downstream MCP servers
