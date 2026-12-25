@@ -20,7 +20,7 @@ pub fn isAbsolute(raw: []const u8) bool {
 }
 
 /// Normalizes separators to '/' on Windows comparison and strips trailing slashes (preserving root).
-fn normalizeForCompare(allocator: std.mem.Allocator, p: []const u8) ![]u8 {
+pub fn normalizeForCompare(allocator: std.mem.Allocator, p: []const u8) ![]u8 {
     var out = try allocator.alloc(u8, p.len);
     for (p, 0..) |ch, i| {
         if (builtin.os.tag == .windows) {
@@ -218,5 +218,74 @@ test "ensureAllowedWithOptions enforces sensitive paths even when allow_outside 
     try std.testing.expectError(
         error.SensitivePath,
         ensureAllowedWithOptions(a, io, auth, ws, home, true),
+    );
+}
+
+test "ensureAllowedReadWithOptions allows symlink inside workspace and blocks sensitive target" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const ext = try std.fs.path.join(a, &.{ root, "ext" });
+    defer a.free(ext);
+    const fake_home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(fake_home);
+    const ssh_dir = try std.fs.path.join(a, &.{ fake_home, ".ssh" });
+    defer a.free(ssh_dir);
+
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, ws);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, ext);
+    try Io.Dir.createDirPath(Io.Dir.cwd(), io, ssh_dir);
+
+    const ext_file = try std.fs.path.join(a, &.{ ext, "guide.md" });
+    defer a.free(ext_file);
+    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = ext_file, .data = "ok" });
+
+    const ssh_key = try std.fs.path.join(a, &.{ ssh_dir, "id_ed25519" });
+    defer a.free(ssh_key);
+    try Io.Dir.writeFile(Io.Dir.cwd(), io, .{ .sub_path = ssh_key, .data = "secret" });
+
+    // Direct read outside workspace is rejected when allow_outside is false.
+    try std.testing.expectError(
+        error.OutsideWorkspace,
+        ensureAllowedReadWithOptions(a, io, ext_file, ws, fake_home, false),
+    );
+    // Sensitive path is always rejected even when allow_outside is true.
+    try std.testing.expectError(
+        error.SensitivePath,
+        ensureAllowedReadWithOptions(a, io, ssh_key, ws, fake_home, true),
+    );
+
+    // Symlink placed inside workspace pointing to a safe external dir is allowed for read,
+    // while a symlink pointing to a sensitive dir is still rejected.
+    const safe_link = try std.fs.path.join(a, &.{ ws, "linked_ext" });
+    defer a.free(safe_link);
+    Io.Dir.symLink(Io.Dir.cwd(), io, ext, safe_link, .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return, // Windows without Developer Mode / symlink privilege
+        else => return err,
+    };
+    const safe_through_link = try std.fs.path.join(a, &.{ safe_link, "guide.md" });
+    defer a.free(safe_through_link);
+    const resolved_safe = try ensureAllowedReadWithOptions(a, io, safe_through_link, ws, fake_home, false);
+    defer a.free(resolved_safe);
+    try std.testing.expect(try within(a, resolved_safe, ext));
+
+    const sens_link = try std.fs.path.join(a, &.{ ws, "linked_ssh" });
+    defer a.free(sens_link);
+    Io.Dir.symLink(Io.Dir.cwd(), io, ssh_dir, sens_link, .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return,
+        else => return err,
+    };
+    const sens_through_link = try std.fs.path.join(a, &.{ sens_link, "id_ed25519" });
+    defer a.free(sens_through_link);
+    try std.testing.expectError(
+        error.SensitivePath,
+        ensureAllowedReadWithOptions(a, io, sens_through_link, ws, fake_home, false),
     );
 }

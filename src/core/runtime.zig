@@ -237,20 +237,11 @@ pub const Runtime = struct {
         const dir = try config.configDir(allocator, self.io, self.env);
         defer allocator.free(dir);
 
-        var norm = try allocator.alloc(u8, self.workspace.len);
+        const norm = try path_mod.normalizeForCompare(allocator, self.workspace);
         defer allocator.free(norm);
-        for (self.workspace, 0..) |ch, i| {
-            if (@import("builtin").os.tag == .windows) {
-                norm[i] = if (ch == '\\') '/' else std.ascii.toLower(ch);
-            } else {
-                norm[i] = ch;
-            }
-        }
-        var nlen = norm.len;
-        while (nlen > 1 and norm[nlen - 1] == '/') nlen -= 1;
 
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(norm[0..nlen], &digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(norm, &digest, .{});
         const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
         return std.fs.path.join(allocator, &.{ dir, "projects", &hex, "notes.json" });
     }
@@ -399,18 +390,36 @@ pub const Runtime = struct {
 
         const now = self.nowSec();
         if (existing_idx) |idx| {
-            self.allocator.free(self.memories.items[idx].raw_json);
+            const old_raw = self.memories.items[idx].raw_json;
+            const old_ts = self.memories.items[idx].updated_at;
             self.memories.items[idx].raw_json = raw;
             self.memories.items[idx].updated_at = now;
+            if (is_proj) {
+                self.saveProjectNotesLocked() catch |err| {
+                    self.memories.items[idx].raw_json = old_raw;
+                    self.memories.items[idx].updated_at = old_ts;
+                    return err;
+                };
+            }
+            self.allocator.free(old_raw);
         } else {
+            const scope_dup = try self.allocator.dupe(u8, scope);
+            errdefer self.allocator.free(scope_dup);
+            const key_dup = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_dup);
             try self.memories.append(self.allocator, .{
-                .scope = try self.allocator.dupe(u8, scope),
-                .key = try self.allocator.dupe(u8, key),
+                .scope = scope_dup,
+                .key = key_dup,
                 .raw_json = raw,
                 .updated_at = now,
             });
+            if (is_proj) {
+                self.saveProjectNotesLocked() catch |err| {
+                    _ = self.memories.pop();
+                    return err;
+                };
+            }
         }
-        if (is_proj) try self.saveProjectNotesLocked();
         return raw.len;
     }
 

@@ -9,6 +9,7 @@ zig-pkg/
 
 # Local environment configuration
 .env
+mcp.json
 
 # Internal planning & rewrite notes
 REWRITE2ZIG.md

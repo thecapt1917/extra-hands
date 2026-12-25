@@ -1164,7 +1164,8 @@ fn handleRequest(
             return;
         }
         const mcp_sid = req.header("mcp-session-id");
-        const header_sid: []const u8 = if (mcp_sid) |s| (if (s.len > 0) s else "http-local") else "http-local";
+        const raw_sid: []const u8 = if (mcp_sid) |s| (if (s.len > 0) s else "http-local") else "http-local";
+        const header_sid: []const u8 = if (std.mem.eql(u8, raw_sid, runtime_mod.project_scope)) "http-local" else raw_sid;
         var scope: []const u8 = header_sid;
         if (require_oauth or oauth.static_bearer != null) {
             const auth_hdr = req.header("authorization") orelse "";

@@ -352,7 +352,11 @@ fn dispatch(
         return .{ .text = try svc.tasks.manageTask(allocator, session_id, action, getString(obj, "TaskId"), getString(obj, "Input")) };
     }
     if (std.mem.eql(u8, tool_name, "session_memory") or std.mem.eql(u8, tool_name, "project_notes")) {
-        const target_scope = if (std.mem.eql(u8, tool_name, "project_notes")) runtime_mod.project_scope else session_id;
+        const is_project = std.mem.eql(u8, tool_name, "project_notes");
+        if (!is_project and std.mem.eql(u8, session_id, runtime_mod.project_scope)) {
+            return error.ReservedSessionScope;
+        }
+        const target_scope = if (is_project) runtime_mod.project_scope else session_id;
         const action = getString(obj, "Action") orelse return error.MissingAction;
         if (std.mem.eql(u8, action, "set")) {
             const key = getString(obj, "Key") orelse return error.MissingKey;

@@ -58,7 +58,7 @@ pub const LoginThrottle = struct {
         return @intCast(@divFloor(Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_s));
     }
 
-    fn pruneLocked(self: *LoginThrottle, key: ?[]const u8) void {
+    fn pruneLocked(self: *LoginThrottle) void {
         const cutoff = self.nowSec() - failure_window_seconds;
         var i: usize = 0;
         while (i < self.failures.items.len) {
@@ -69,7 +69,6 @@ pub const LoginThrottle = struct {
                 i += 1;
             }
         }
-        _ = key;
     }
 
     fn countLocked(self: *LoginThrottle, key: []const u8) usize {
@@ -83,14 +82,14 @@ pub const LoginThrottle = struct {
     pub fn throttled(self: *LoginThrottle, key: []const u8) bool {
         self.lock();
         defer self.unlock();
-        self.pruneLocked(key);
+        self.pruneLocked();
         return self.countLocked(key) >= max_failures or self.countLocked("") >= max_global_failures;
     }
 
     pub fn fail(self: *LoginThrottle, key: []const u8) void {
         self.lock();
         defer self.unlock();
-        self.pruneLocked(key);
+        self.pruneLocked();
         // Bounded storage: count distinct keys properly and drop the oldest entry when full.
         var distinct: usize = 0;
         for (self.failures.items, 0..) |f, i| {
@@ -564,8 +563,11 @@ pub fn dashboardLiveHtml(
                 if (std.mem.eql(u8, s.status, "done")) done_steps_all += 1;
             }
         }
-        total_mem_keys = rt.memories.items.len;
-        for (rt.memories.items) |m| total_mem_bytes += m.raw_json.len;
+        for (rt.memories.items) |m| {
+            if (std.mem.eql(u8, m.scope, runtime_mod.project_scope)) continue;
+            total_mem_keys += 1;
+            total_mem_bytes += m.raw_json.len;
+        }
     }
     var total_calls: u64 = 0;
     var error_calls: u64 = 0;
@@ -829,25 +831,27 @@ pub fn dashboardLiveHtml(
                 defer allocator.free(sz);
                 try out.appendSlice(allocator, sz);
             }
-            try out.appendSlice(allocator, "</tbody></table><form method=\"POST\" action=\"/web/project-notes/clear\" style=\"margin-top:8px\"><input type=\"hidden\" name=\"csrf\" value=\"");
+            try out.appendSlice(allocator, "</tbody></table><div style=\"padding:8px 16px\"><form method=\"POST\" action=\"/web/project-notes/clear\" style=\"margin:0\"><input type=\"hidden\" name=\"csrf\" value=\"");
             try appendHtmlEscaped(allocator, &out, csrf);
-            try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Clear project notes</button></form></div></section>");
+            try out.appendSlice(allocator, "\"><button class=\"btn btn-secondary btn-sm\" type=\"submit\">Clear project notes</button></form></div></div></section>");
         }
 
+        const sess_mem_count = rt.memories.items.len - pnotes_count;
         const mh = try std.fmt.allocPrint(
             allocator,
             "<section class=\"rail-sec\" id=\"memory\"><div class=\"rail-head\">" ++
             "<h2 class=\"pane-title\">Session Memory</h2>" ++
             "<span class=\"pane-count\"><strong>{d}</strong> keys</span></div><div class=\"rail-body\">",
-            .{rt.memories.items.len},
+            .{sess_mem_count},
         );
         defer allocator.free(mh);
         try out.appendSlice(allocator, mh);
-        if (rt.memories.items.len == 0) {
+        if (sess_mem_count == 0) {
             try out.appendSlice(allocator, "<p class=\"empty-sm\">No session memory keys.</p>");
         } else {
             try out.appendSlice(allocator, "<table class=\"mem-table\"><thead><tr><th>Scope</th><th>Key</th><th class=\"num\">Bytes</th></tr></thead><tbody>");
             for (rt.memories.items) |m| {
+                if (std.mem.eql(u8, m.scope, runtime_mod.project_scope)) continue;
                 try out.appendSlice(allocator, "<tr><td>");
                 try appendHtmlEscaped(allocator, &out, m.scope);
                 try out.appendSlice(allocator, "</td><td>");
