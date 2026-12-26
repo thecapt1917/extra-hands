@@ -25,3 +25,6 @@ plans/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Separate Cloudflare Workers relay project
+cf-workers/
