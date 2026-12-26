@@ -143,6 +143,17 @@ If your web AI agent supports Agent Skills (`SKILL.md`), install [`skills/extra-
 - [Tools & MCP Gateway](docs/tools.md) — all 18 built-in tools (including `project_notes`), embedded Code Mode, and downstream MCP servers
 - [Development & Testing](docs/development.md) — building, Zig unit tests, Python parity suite, and roadmap
 
+---
+
+## Support
+
+If Extra Hands saves you time, you can support its development:
+
+<p>
+  <a href="https://trakteer.id/stpn17/tip" target="_blank"><img src="https://cdn.trakteer.id/images/embed/trbtn-red-5.png" alt="Support me on Trakteer" height="36"></a>
+  <a href="https://ko-fi.com/stpn_17" target="_blank"><img src="https://cdn.prod.website-files.com/5c14e387dab576fe667689cf/670f5a01c01ea9191809398c_support_me_on_kofi_blue.avif" alt="Support me on Ko-fi" height="36"></a>
+</p>
+
 <div align="center">
 
 **Extra Hands** — your workspace, in the hands of your AI.
